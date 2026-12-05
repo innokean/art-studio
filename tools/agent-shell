@@ -1,0 +1,7 @@
+#!/bin/sh
+# The assistant's bash: lower CPU and I/O priority than the engines, and first in line for the kernel's
+# OOM killer, so a runaway script slows down or dies instead of starving or killing the backend's engines
+# on a shared host. Raising one's own oom_score_adj needs no privileges.
+echo 500 > /proc/self/oom_score_adj 2>/dev/null
+if command -v ionice >/dev/null 2>&1; then exec nice -n 10 ionice -c 3 /bin/bash "$@"; fi
+exec nice -n 10 /bin/bash "$@"

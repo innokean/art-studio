@@ -1,0 +1,11 @@
+[project]
+name = "studio-tools"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.5.4",
+    "opencv-python-headless>=5.0.0.93",
+    "pillow>=13.0.0",
+    "scikit-image>=0.26.0",
+    "scipy>=1.18.1",
+]

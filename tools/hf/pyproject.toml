@@ -1,0 +1,7 @@
+[project]
+name = "art-studio-hf"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "huggingface-hub>=1.0.0",
+]

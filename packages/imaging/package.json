@@ -1,0 +1,11 @@
+{
+  "name": "@editor/imaging",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./*": "./src/*"
+  },
+  "dependencies": {
+    "sharp": "^0.35.5"
+  }
+}

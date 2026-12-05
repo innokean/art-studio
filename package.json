@@ -1,0 +1,28 @@
+{
+  "name": "art-studio",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "bootstrap": "node scripts/setup.ts bootstrap",
+    "setup": "node scripts/setup.ts",
+    "start": "npm run build -w apps/web && node scripts/start.ts",
+    "server": "node apps/server/src/main.ts",
+    "dev": "node scripts/dev.mjs",
+    "test": "node --test \"apps/server/src/**/*.test.ts\" \"packages/*/src/**/*.test.ts\" \"scripts/*.test.ts\" && npm run test -w apps/web",
+    "studio-run": "node apps/server/src/cli/run.ts",
+    "studio-smoke": "node apps/server/src/cli/smoke.ts",
+    "typecheck": "tsc -p apps/server --noEmit && tsc -p packages/imaging --noEmit && tsc -p packages/config --noEmit && npm run build -w apps/web",
+    "tools:python": "uv sync --locked --project tools/python"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}

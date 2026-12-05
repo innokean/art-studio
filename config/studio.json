@@ -1,0 +1,10 @@
+{
+  "host": "127.0.0.1",
+  "port": 8090,
+  "dataDir": "data/studio",
+  "devPort": 5173,
+  "backend": "http://127.0.0.1:8095",
+  "orchestrator": "qwen3.8",
+  "prompts": {},
+  "defaults": { "generateCandidates": 1, "editCandidates": 1, "editMegapixels": 1 }
+}
