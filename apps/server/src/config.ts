@@ -9,6 +9,8 @@ export interface StudioConfig {
   port: number;
   /** Serve HTTPS with a self-signed certificate (tls.ts), so browsers on other machines allow the microphone. */
   https: boolean;
+  /** Extra Host header values allowed by the HTTP guard (e.g. reverse proxy or custom DNS names). */
+  extraHosts: string[];
   dataDir: string;
   devPort: number;
   backend: string;
@@ -33,10 +35,16 @@ export function loadStudioConfig(path = studioConfigPath()): StudioConfig {
   const tokenFile = process.env.STUDIO_BACKEND_TOKEN_FILE ?? (file as { backendTokenFile?: string }).backendTokenFile;
   const backendToken = tokenFile ? readFileSync(resolve(repoRoot, tokenFile), "utf8").trim() || undefined : undefined;
   const prompts = Object.fromEntries(Object.entries(file.prompts ?? {}).map(([k, v]) => [k, resolveFile(promptRef(v)).path]));
+  const extraEnv = (process.env.STUDIO_EXTRA_HOSTS ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const extraHosts = [...new Set([...(file.extraHosts ?? []), ...extraEnv])];
   return {
     host: setting("HOST", file.host ?? "127.0.0.1"),
     port: Number(setting("PORT", String(file.port ?? 8090))),
     https: ["1", "true"].includes(setting("STUDIO_HTTPS", String(file.https ?? false))),
+    extraHosts,
     dataDir: resolve(repoRoot, setting("STUDIO_DATA_DIR", process.env.STUDIO_DATA ?? file.dataDir ?? "data/studio")),
     devPort: file.devPort ?? 5173,
     backend: setting("STUDIO_BACKEND_URL", process.env.STUDIO_BACKEND ?? file.backend ?? "http://127.0.0.1:8095"),

@@ -4,8 +4,7 @@ import type { StudioConfig } from "./config.ts";
 
 /**
  * Studio's HTTP client for `model-service` (v2 API): `/api/registry`, `/api/status`,
- * `/api/blobs`, `/api/tasks`, `/v1/chat/completions`, `/v1/audio/*`, `/api/prewarm`,
- * and `/api/client/release`.
+ * `/api/blobs`, `/api/tasks`, `/v1/chat/completions`, `/v1/audio/*`, and `/api/client/release`.
  *
  * Sends `X-Client-Id` consistently on every request so Studio shares one exclusivity
  * session across chat, voice, blobs, and render tasks, and releases cleanly on shutdown.
@@ -149,7 +148,6 @@ function resolveEnhancers(reg: RegistryView): Record<string, EnhancerBinding> {
     out[key] = { modelId, devices };
   };
 
-  // Explicit role hints: e.g. roles["enhance:qwen-t2i"], roles["enhance:qwen"], roles["pe-qwen"], roles["magic-prompt"]
   for (const [role, target] of Object.entries(roles)) {
     if (role.startsWith("enhance:")) bind(role.slice("enhance:".length), target);
     else if (role === "magic-prompt") bind("ideogram", target);
@@ -179,9 +177,57 @@ export function catalogOf(r: RegistryView): Catalog {
 
 export class BackendError extends Error {
   readonly status: number;
-  constructor(status: number, message: string) {
+  readonly type?: string;
+  readonly retryAfterMs?: number;
+  constructor(status: number, message: string, opts?: { type?: string; retryAfterMs?: number }) {
     super(message);
     this.status = status;
+    this.type = opts?.type;
+    this.retryAfterMs = opts?.retryAfterMs;
+  }
+}
+
+export function isRetryable503(e: unknown): e is BackendError {
+  return (
+    e instanceof BackendError &&
+    e.status === 503 &&
+    (e.type === "resource_busy" || e.type === "degraded" || e.type === "switching" || e.retryAfterMs !== undefined)
+  );
+}
+
+async function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) throw signal.reason ?? new Error("aborted");
+  await new Promise<void>((resolve, reject) => {
+    const t = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(t);
+      reject(signal?.reason ?? new Error("aborted"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export async function withRetry503<T>(
+  fn: () => Promise<T>,
+  opts: { signal?: AbortSignal; maxWaitMs?: number; onRetry?: (e: BackendError, delayMs: number) => void } = {},
+): Promise<T> {
+  const maxWaitMs = opts.maxWaitMs ?? 120_000;
+  const started = Date.now();
+  for (;;) {
+    try {
+      return await fn();
+    } catch (e) {
+      if (!isRetryable503(e)) throw e;
+      const elapsed = Date.now() - started;
+      const remaining = maxWaitMs - elapsed;
+      if (remaining <= 0) throw e;
+      const delay = Math.min(remaining, Math.max(250, Math.min(15_000, e.retryAfterMs ?? 2000)));
+      opts.onRetry?.(e, delay);
+      await sleepAbortable(delay, opts.signal);
+    }
   }
 }
 
@@ -206,13 +252,35 @@ export interface TaskView {
   result?: SdTaskResult | Record<string, unknown> | null;
 }
 
-/** The message of an OpenAI-style error body, else its text. */
-function errorMessage(text: string): string {
+/** Parse an OpenAI-style or plain error body + Retry-After header into a BackendError. */
+export function parseBackendError(r: Pick<Response, "status" | "headers">, text: string): BackendError {
+  let message = text.slice(0, 500);
+  let type: string | undefined;
+  let retryAfterMs: number | undefined;
   try {
-    return (JSON.parse(text) as { error?: { message?: string } }).error?.message ?? text.slice(0, 500);
+    const parsed = JSON.parse(text) as {
+      error?: { message?: string; type?: string; retryAfterMs?: number; retry_after_ms?: number };
+    };
+    if (parsed.error?.message) message = parsed.error.message;
+    if (typeof parsed.error?.type === "string") type = parsed.error.type;
+    const rawRetry = parsed.error?.retryAfterMs ?? parsed.error?.retry_after_ms;
+    if (typeof rawRetry === "number" && Number.isFinite(rawRetry) && rawRetry > 0) retryAfterMs = rawRetry;
   } catch {
-    return text.slice(0, 500);
+    // plain text fallback
   }
+  if (retryAfterMs === undefined) {
+    const hdr = r.headers.get("retry-after");
+    if (hdr) {
+      const secs = Number(hdr);
+      if (Number.isFinite(secs) && secs > 0) retryAfterMs = Math.round(secs * 1000);
+    }
+  }
+  return new BackendError(r.status, message, { type, retryAfterMs });
+}
+
+function combineSignals(timeoutMs: number, signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([timeout, signal]) : timeout;
 }
 
 export const TERMINAL = new Set(["committed", "failed", "cancelled"]);
@@ -236,7 +304,14 @@ export class BackendClient {
     };
   }
 
-  private async call<T>(method: string, path: string, body?: unknown, timeoutMs = 60_000, extraHeaders?: Record<string, string>): Promise<T> {
+  private async call<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    timeoutMs = 60_000,
+    extraHeaders?: Record<string, string>,
+    signal?: AbortSignal,
+  ): Promise<T> {
     let r: Response;
     try {
       r = await fetch(this.url + path, {
@@ -247,13 +322,14 @@ export class BackendClient {
           ...(extraHeaders ?? {}),
         },
         body: body === undefined ? undefined : JSON.stringify(body),
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: combineSignals(timeoutMs, signal),
       });
     } catch (e) {
+      if (signal?.aborted) throw signal.reason ?? e;
       throw new BackendError(0, `model-service at ${this.url} is not reachable (${(e as Error).message}); start it with: systemctl --user start model-service`);
     }
     const text = await r.text();
-    if (!r.ok) throw new BackendError(r.status, errorMessage(text));
+    if (!r.ok) throw parseBackendError(r, text);
     return (text ? JSON.parse(text) : undefined) as T;
   }
 
@@ -265,51 +341,72 @@ export class BackendClient {
     return this.call<StatusView>("GET", "/api/status", undefined, 5000);
   }
 
-  /** Upload bytes unless model-service already has them; returns their sha256. */
-  async putBlob(bytes: Buffer): Promise<string> {
+  /** Upload bytes unless model-service already has them (unless `force` is true); returns their sha256. */
+  async putBlob(bytes: Buffer, opts: { force?: boolean; signal?: AbortSignal } = {}): Promise<string> {
     const sha = createHash("sha256").update(bytes).digest("hex");
-    const head = await fetch(`${this.url}/api/blobs/${sha}`, { method: "HEAD", headers: this.auth, signal: AbortSignal.timeout(10_000) }).catch(() => null);
-    if (head?.status === 200) return sha;
-    const r = await fetch(`${this.url}/api/blobs/${sha}`, {
-      method: "PUT",
-      headers: { ...this.auth, "Content-Type": "application/octet-stream" },
-      body: new Uint8Array(bytes),
-      signal: AbortSignal.timeout(120_000),
-    });
-    if (!r.ok) throw new BackendError(r.status, `blob upload: ${(await r.text()).slice(0, 300)}`);
+    if (!opts.force) {
+      const head = await fetch(`${this.url}/api/blobs/${sha}`, {
+        method: "HEAD",
+        headers: this.auth,
+        signal: combineSignals(10_000, opts.signal),
+      }).catch((e) => {
+        if (opts.signal?.aborted) throw opts.signal.reason ?? e;
+        return null;
+      });
+      if (head?.status === 200) return sha;
+    }
+    let r: Response;
+    try {
+      r = await fetch(`${this.url}/api/blobs/${sha}`, {
+        method: "PUT",
+        headers: { ...this.auth, "Content-Type": "application/octet-stream" },
+        body: new Uint8Array(bytes),
+        signal: combineSignals(120_000, opts.signal),
+      });
+    } catch (e) {
+      if (opts.signal?.aborted) throw opts.signal.reason ?? e;
+      throw new BackendError(0, `blob upload: model-service at ${this.url} is not reachable (${(e as Error).message})`);
+    }
+    if (!r.ok) throw parseBackendError(r, await r.text());
     return sha;
   }
 
-  /** A stored asset: Studio's asset sha is the same sha256, so a present blob is not sent again. */
-  async putFile(sha: string, path: string): Promise<string> {
-    const head = await fetch(`${this.url}/api/blobs/${sha}`, { method: "HEAD", headers: this.auth, signal: AbortSignal.timeout(10_000) }).catch(() => null);
-    return head?.status === 200 ? sha : this.putBlob(readFileSync(path));
-  }
-
-  async getBlob(sha: string): Promise<Buffer> {
-    const r = await fetch(`${this.url}/api/blobs/${sha}`, { headers: this.auth, signal: AbortSignal.timeout(120_000) });
-    if (!r.ok) throw new BackendError(r.status, `blob ${sha}: HTTP ${r.status}`);
+  async getBlob(sha: string, signal?: AbortSignal): Promise<Buffer> {
+    let r: Response;
+    try {
+      r = await fetch(`${this.url}/api/blobs/${sha}`, {
+        headers: this.auth,
+        signal: combineSignals(120_000, signal),
+      });
+    } catch (e) {
+      if (signal?.aborted) throw signal.reason ?? e;
+      throw new BackendError(0, `blob ${sha}: model-service at ${this.url} is not reachable (${(e as Error).message})`);
+    }
+    if (!r.ok) throw parseBackendError(r, await r.text());
     return Buffer.from(await r.arrayBuffer());
   }
 
-  submitTask(body: Record<string, unknown>) {
-    return this.call<TaskView>("POST", "/api/tasks", body);
+  submitTask(
+    body: Record<string, unknown>,
+    opts: { signal?: AbortSignal; maxWaitMs?: number; onRetry?: (e: BackendError, delayMs: number) => void } = {},
+  ) {
+    return withRetry503(() => this.call<TaskView>("POST", "/api/tasks", body, 60_000, undefined, opts.signal), opts);
   }
 
-  checkTask(body: Record<string, unknown>) {
-    return this.call<{ ok: true; kind: string; recipe: string; renders?: number }>("POST", "/api/tasks/check", body);
+  task(id: string, signal?: AbortSignal) {
+    return this.call<TaskView>("GET", `/api/tasks/${id}`, undefined, 60_000, undefined, signal);
   }
 
-  task(id: string) {
-    return this.call<TaskView>("GET", `/api/tasks/${id}`);
-  }
-
-  waitTask(id: string, timeoutMs: number) {
-    return this.call<TaskView>("GET", `/api/tasks/${id}/wait?timeoutMs=${timeoutMs}`, undefined, timeoutMs + 30_000);
+  waitTask(id: string, timeoutMs: number, signal?: AbortSignal) {
+    return this.call<TaskView>("GET", `/api/tasks/${id}/wait?timeoutMs=${timeoutMs}`, undefined, timeoutMs + 30_000, undefined, signal);
   }
 
   cancelTask(id: string) {
     return this.call<{ cancelled: boolean }>("POST", `/api/tasks/${id}/cancel`, {});
+  }
+
+  cancelClientTasks() {
+    return this.call<{ cancelled: number }>("POST", `/api/tasks/cancel?client=${encodeURIComponent(this.clientId)}`, {}, 5000);
   }
 
   ackTask(id: string) {
@@ -317,41 +414,53 @@ export class BackendClient {
   }
 
   /** Direct non-streaming OpenAI chat call (used by Studio's prompt enhancer). */
-  async chat(body: Record<string, unknown>, opts: { prewarmTarget?: string; timeoutMs?: number } = {}): Promise<string> {
+  async chat(
+    body: Record<string, unknown>,
+    opts: { prewarmTarget?: string; timeoutMs?: number; signal?: AbortSignal; onRetry?: (e: BackendError, delayMs: number) => void } = {},
+  ): Promise<string> {
     const headers = opts.prewarmTarget ? { "X-Prewarm-Target": opts.prewarmTarget } : undefined;
-    const r = await fetch(`${this.url}/v1/chat/completions`, {
-      method: "POST",
-      headers: { ...this.auth, "Content-Type": "application/json", ...(headers ?? {}) },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(opts.timeoutMs ?? 15 * 60_000),
-    }).catch((e: Error) => {
-      throw new BackendError(0, `model-service at ${this.url} is not reachable (${e.message})`);
-    });
-    const text = await r.text();
-    if (!r.ok) throw new BackendError(r.status, errorMessage(text));
-    return text;
-  }
-
-  prewarm(target: string, priority: "interactive" | "batch" = "interactive") {
-    return this.call<{ ok: boolean; key: string }>("POST", "/api/prewarm", { target, priority }, 10_000);
+    return withRetry503(
+      async () => {
+        let r: Response;
+        try {
+          r = await fetch(`${this.url}/v1/chat/completions`, {
+            method: "POST",
+            headers: { ...this.auth, "Content-Type": "application/json", ...(headers ?? {}) },
+            body: JSON.stringify(body),
+            signal: combineSignals(opts.timeoutMs ?? 30 * 60_000, opts.signal),
+          });
+        } catch (e) {
+          if (opts.signal?.aborted) throw opts.signal.reason ?? e;
+          throw new BackendError(0, `model-service at ${this.url} is not reachable (${(e as Error).message})`);
+        }
+        const text = await r.text();
+        if (!r.ok) throw parseBackendError(r, text);
+        return text;
+      },
+      { signal: opts.signal, onRetry: opts.onRetry },
+    );
   }
 
   release() {
-    return this.call<{ released: boolean; previous: string | null }>("POST", "/api/client/release", {}, 5000);
+    return this.call<{ released: boolean; previous?: string | null; reason?: string }>("POST", "/api/client/release", {}, 5000);
   }
 
   /** Transcribe WAV or MP3 bytes; the audio is sent in the request and kept nowhere. */
   async transcribe(audio: Buffer, model: string, signal?: AbortSignal): Promise<string> {
-    const r = await fetch(`${this.url}/v1/audio/transcriptions?model=${encodeURIComponent(model)}`, {
-      method: "POST",
-      headers: { ...this.auth, "Content-Type": "application/octet-stream" },
-      body: new Uint8Array(audio),
-      signal: signal ?? AbortSignal.timeout(120_000),
-    }).catch((e: Error) => {
-      throw new BackendError(0, `model-service at ${this.url} is not reachable (${e.message})`);
-    });
+    let r: Response;
+    try {
+      r = await fetch(`${this.url}/v1/audio/transcriptions?model=${encodeURIComponent(model)}`, {
+        method: "POST",
+        headers: { ...this.auth, "Content-Type": "application/octet-stream" },
+        body: new Uint8Array(audio),
+        signal: signal ?? AbortSignal.timeout(120_000),
+      });
+    } catch (e) {
+      if (signal?.aborted) throw signal.reason ?? e;
+      throw new BackendError(0, `model-service at ${this.url} is not reachable (${(e as Error).message})`);
+    }
     const text = await r.text();
-    if (!r.ok) throw new BackendError(r.status, errorMessage(text));
+    if (!r.ok) throw parseBackendError(r, text);
     return String((JSON.parse(text) as { text?: unknown }).text ?? "");
   }
 
@@ -363,7 +472,7 @@ export class BackendClient {
       body: JSON.stringify({ model: o.model, input, ...(o.voice ? { voice: o.voice } : {}), response_format: "pcm16", stream: true }),
       signal,
     });
-    if (!r.ok) throw new BackendError(r.status, errorMessage(await r.text()));
+    if (!r.ok) throw parseBackendError(r, await r.text());
     return r.body!;
   }
 }

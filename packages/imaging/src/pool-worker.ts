@@ -2,12 +2,16 @@ import { parentPort } from "node:worker_threads";
 import { blendPatch } from "./blend.ts";
 import { compositeResult } from "./edit.ts";
 import { fromWire } from "./pool.ts";
+import { adjust, clone, warp } from "./retouch.ts";
 
 /** The worker side of PixelPool: runs one job at a time and transfers the output buffers back. */
 
 const jobs: Record<string, (...args: never[]) => unknown> = {
   composite: compositeResult as never,
   blend: blendPatch as never,
+  adjust: adjust as never,
+  clone: clone as never,
+  warp: warp as never,
 };
 
 /** ArrayBuffers of the result that can be moved instead of copied. */

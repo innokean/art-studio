@@ -89,9 +89,9 @@ test("catalogOf & llmOf map model-service v2 profiles, enhancers, and prewarm ov
   assert.equal(prepared.taskBody.recipe, "qwen-image-21");
   assert.ok((prepared.width as number) > (prepared.height as number), "16:9 ratio applied from enhancer");
 
-  // Plain generate with no post steps skips redundant PNG re-encode (returns exact input buffer)
+  // Plain generate skips redundant PNG re-encode (returns exact input buffer)
   const rawPng = await sharp({ create: { width: 64, height: 64, channels: 4, background: { r: 1, g: 2, b: 3, alpha: 1 } } }).png().toBuffer();
-  const fin = await finalizeCandidate(rawPng, { post: [] });
+  const fin = await finalizeCandidate(rawPng, {});
   assert.equal(fin.png, rawPng);
   assert.equal(fin.width, 64);
   assert.equal(fin.height, 64);

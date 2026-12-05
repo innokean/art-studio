@@ -1,4 +1,4 @@
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import type { ImageOp, ModelParams, PreferenceEvent, Region, ThinkingLevel, UpscaleBack, Version, VoiceSettings } from "@editor/schema";
@@ -60,6 +60,20 @@ export class StudioStore {
     this.assetDir = resolve(dir, "assets");
     mkdirSync(this.assetDir, { recursive: true });
     const file = resolve(dir, "state.json");
+    const bak = resolve(dir, "state.json.bak");
+    let loaded: Partial<StudioState> = {};
+    if (existsSync(file)) {
+      try {
+        loaded = JSON.parse(readFileSync(file, "utf8")) as Partial<StudioState>;
+      } catch (e) {
+        if (existsSync(bak)) {
+          console.warn(`studio: state.json is corrupt (${(e as Error).message}); falling back to state.json.bak`);
+          loaded = JSON.parse(readFileSync(bak, "utf8")) as Partial<StudioState>;
+        } else {
+          throw e;
+        }
+      }
+    }
     this.state = {
       nextVersion: 1,
       nextOp: 1,
@@ -71,10 +85,10 @@ export class StudioStore {
       regions: [],
       ops: [],
       preferenceEvents: [],
-      ...(existsSync(file) ? (JSON.parse(readFileSync(file, "utf8")) as Partial<StudioState>) : {}),
+      ...loaded,
     };
-    // GPU work in flight when the process died is lost with sd-server. The op stays visible as "interrupted";
-    // a resumed tool call that owns it renders it again.
+    // Ops that were still queued/running when Studio exited are marked "interrupted" until reconciled
+    // against model-service's durable tasks or resumed by their owning tool call.
     let changed = false;
     // ESRGAN upscale-back was removed with sd-server's upscale endpoint; a saved choice falls back to the default.
     if ((this.state.upscale as string | undefined) === "esrgan") {
@@ -92,6 +106,14 @@ export class StudioStore {
   }
 
   save() {
+    const file = resolve(this.dir, "state.json");
+    if (existsSync(file)) {
+      try {
+        copyFileSync(file, resolve(this.dir, "state.json.bak"));
+      } catch {
+        // best-effort backup before atomic replacement
+      }
+    }
     writeAtomic(this.dir, "state.json", JSON.stringify(this.state, null, 1));
   }
 

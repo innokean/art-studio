@@ -26,14 +26,19 @@ import type { StudioDefaults } from "../config.ts";
 import { LOCAL_PROVIDER, type BackendLlm } from "../engines/llm-provider.ts";
 import { heal as healImage, Lama } from "../images/inpaint.ts";
 import { rasterToPng, toRaster, type Raster, type Rect } from "@editor/imaging/pixels.ts";
-import { adjust as adjustImage, clone as cloneImage, straightenPoints, warp as warpImage } from "../images/retouch.ts";
+import { pixelPool } from "@editor/imaging/pool.ts";
+import { straightenPoints } from "../images/retouch.ts";
 import { shapesOf } from "@editor/imaging/edit.ts";
-import { filesWorkspace, insideDir, PYTHON_PROJECT } from "./files.ts";
+import { filesWorkspace, insideDir } from "./files.ts";
+import { enhanceFor, modelFor, runImageOp, seedFor } from "./ops.ts";
+import { buildJudgeContent, filesPrompt, groundBox, orchestratorPrompt, preview, type Box, type StudioMode } from "./prompts.ts";
 import { JUDGE_PROMPT, parseReview } from "./review.ts";
 import { RenderBudget } from "./budget.ts";
 import type { Renderer } from "./renderer.ts";
 import type { ChatItem, ChatView, RegionInput, RunFailure } from "@editor/schema";
 import type { ImageOp, Region, StudioStore, ThinkingLevel } from "./store.ts";
+
+export { enhanceFor, groundBox, modelFor, preview, type StudioMode };
 
 /** What the agent needs from its host: the backend LLMs, the backend's recipe catalog and the LaMa model. */
 export interface AgentSetup {
@@ -44,24 +49,6 @@ export interface AgentSetup {
   defaults: StudioDefaults;
 }
 
-/**
- * The model for a render: the tool's choice, else the active model. A model without the capability
- * is an error naming the ones that have it, never a silent substitution.
- */
-export function modelFor(kind: "generate" | "edit", models: string[], arg: string | undefined, active: string): string {
-  const model = arg ?? active;
-  if (!models.includes(model)) throw new Error(`${model} cannot ${kind}${arg ? "" : " (it is the active model)"}; pass model as one of: ${models.join(", ")}`);
-  return model;
-}
-
-/** The enhancer setting for a render: tool argument, else the user's setting, else the recipe's default. */
-export function enhanceFor(catalog: Catalog, params: { enhance?: boolean } | undefined, model: string, arg?: boolean): boolean | undefined {
-  return catalog.family[model] ? (arg ?? params?.enhance ?? catalog.enhanceDefault[model]) : undefined;
-}
-
-/** The agent's interaction mode: who answers its questions and asks for reviews. */
-export type StudioMode = "interactive" | "autonomous";
-
 /** Token use per LLM role, from pi-durable's `pi.usage` ledgers (llama-server-reported counts). */
 export interface UsageRoles {
   /** The orchestrator's conversation (slot 0). */
@@ -70,130 +57,6 @@ export interface UsageRoles {
   judge: { input: number; output: number };
   /** One-off side requests (mark_region grounding on slot 1). */
   side: { input: number; output: number };
-}
-
-/** Prompt shared by both modes; the interaction policy below is appended per mode. */
-const CORE = `You are the assistant of a local image creation and editing studio. You work by calling tools; the images they produce appear in a workspace next to this chat.
-
-Handles:
-- Images are v1, v2, ... Regions are R1, R2, ... Use only handles that appear in the conversation; never invent them.
-- Every user message ends with a [context] block: the current image, the regions attached to the message (with notes), and the active model.
-
-How to act:
-- New picture -> generate. Write one detailed, concrete prompt: subject, composition, setting, lighting, colour palette, medium/style, camera or rendering details. Keep every explicit wish of the requester.
-- The prompt never sets the aspect ratio — the size of the render does (the driver or the tool picks the size). Do not write formats ("2:3", "portrait orientation") into a prompt; describe the composition instead. A format named in a prompt cannot change the image, so never treat its absence in the picture as a flaw.
-- Change to an existing picture -> edit on the current image (unless another is named), passing the attached regions. Local fixes (hands, a hat, a garment, a face, an object) need a region; only a change that is clearly global (whole style, colour grade, season) needs none.
-- The edit instruction describes only the change, concretely ("Correct the left hand: five fingers, natural joints, relaxed grip on the cup"). The tool already adds "keep everything else unchanged".
-- After a tool returns, answer in one or two sentences: which handles were made and anything notable. Do not praise the result.
-- If a tool fails, say so plainly and suggest one concrete next step.
-
-When a fix is asked for ("the eyes are bad, fix them"):
-- Look at the close-up of the attached region (it comes with the message) and, if needed, call inspect for more detail.
-- The yellow outline (box) or yellow paint (painted mask) in a close-up is the region; only pixels inside it can change. First check that the thing named lies inside the outline. If it does not (for example the outline surrounds the mouth while the request talks about the eyes), say what the outline covers and do not edit until the region is corrected (how: see Interaction).
-- First state in one sentence what exactly is wrong (e.g. "the left iris is larger and looks up-left while the right looks at the camera").
-- Then edit with an instruction that describes the corrected end state precisely (e.g. "Make both eyes the same size, irises centred and looking at the camera, matching catchlights; keep eyelids, lashes and skin texture").
-- If the box is too tight for the fix (the object extends beyond it) or far too large, say so and do not edit until the region is corrected.
-- Prefer the instant deterministic tools whenever nothing new has to be drawn; they cannot hallucinate and change only the region:
-  - small defect to remove (blemish, spot, stray hair, dust, small unwanted object) -> heal (fills from the surroundings);
-  - the same on repeating texture (fabric, wall, foliage, sky) where heal would look smeared -> clone (copies real texture; automatic source);
-  - a patch slightly too bright/dark/saturated/warm, noisy, blotchy or soft -> adjust (small values, 0.1-0.3);
-  - a line that should be straight, or a slightly wrong contour -> warp (inspect with grid first to read pixel coordinates).
-  If the result is not good enough, say so and offer edit (diffusion).
-- Subtle corrections that keep the object (smooth a blemish, clean texture, fix a slightly bent line or a small shape error) -> edit with strength 0.25-0.35 (refine mode: re-renders from the existing pixels, so tones and layout stay). Replacing or adding something (new hat, different garment, missing finger) -> no strength.
-- Edited areas are tone-matched to their surroundings automatically.
-- Edit resolution (megapixels): how many pixels the model renders for the edited area (the region plus its margin, or the whole image); the result is scaled to fit. The default ({EDIT_MP} MP) suits most edits. Raise it (up to 4) when the user asks for more detail or sharpness, or for fine detail in a small region (face, eyes, hands, small text, fine texture); lower it for quick drafts. Time grows faster than the pixels: 4 MP takes about 15× as long as 1 MP.
-- Parameter sweeps (steps, cfg): pass sample_steps / txt_cfg per call and keep the outcome comparable with the same fixed seed; one combination per call. Each op records what was actually sent (visible as its parameters).
-
-Models (pass model only when one is named):
-- qwen-image-21: generate + edit, strong prompt following and text. qwen-image-21-turbo: fast drafts (generate only).
-- flux3-klein: generate + edit, photographic detail.
-- ideogram4: generate; best for typography, posters, logos and layout. Its enhancer (on by default) turns your prompt into the JSON caption the model needs; quote exact text to render in the prompt.
-- z-image-turbo (fast) and z-image: generate; photorealism.
-- fibo2-dev: generate + edit; follows long structured (JSON) captions. fibo2-edit-turbo: fast edits only.
-- moss-image-sft: generate.
-- Prompt enhancers: qwen-image-21*, flux3-klein and ideogram4 can first rewrite your prompt with their own enhancer model (flux3-klein and ideogram4: on by default, ~10-30 s; qwen: off by default, 30-90 s). Qwen's and Ideogram's may choose the aspect ratio when no size is given. The tool result quotes the rewritten prompt. With an enhancer, write the intent faithfully and concretely and let the enhancer expand it; keep the exact words for text that must appear in the image.
-
-References:
-- Images attached as references are listed in the [context] block as ref handles (they are ordinary image handles such as v7).
-- Pass them in the references argument and say in the instruction how to use each one, by position: for edit, the image being edited is the first image and references are the second, third, ...; for generate, references are the first, second, ...
-- Example: "Repaint the jacket in the fabric pattern of the second image." or "Create a portrait of the woman in the style of the first image: ...".
-`;
-
-/** Interaction policy, appended to the core prompt per mode (plan 2026-11-03 §3.2). */
-const INTERACTION: Record<StudioMode, string> = {
-  interactive: `
-Interaction (the user is here, sees the images in the workspace and judges them; ask when something is unclear):
-- Use the active model unless the user names another one. Do not switch models on your own; you may suggest one.
-- {CANDIDATES}
-- Local fixes need a region. If none is attached, or the attached one is wrong, too tight or far too large, ask the user to draw or correct the box. You may propose one with mark_region (it appears on their canvas); then stop and let the user confirm or adjust it before you edit. Never edit with a region you proposed until the user has confirmed it, and never replace a box the user drew with your own.
-- Keep using a reference for later requests only while the user's intent clearly continues; otherwise ask.
-- Call review only when the user asks for an assessment, critique or check. Report its findings faithfully and concisely; the user decides.`,
-  autonomous: `
-Interaction (autonomous run: no one watches or answers questions; decide and act):
-- Never ask a question and never wait for an answer; there is no user present. Check your results with review; the requester judges the final result after the run.
-- Work on the current image from the [context] block. Never switch models on your own.
-- Local fixes need a region; if none is attached, create it with mark_region from a description. If the outline covers the wrong thing or is too tight or far too large, call mark_region again with a more precise description (or an explicit box).
-- {CANDIDATES}
-- After producing or changing images, call review on the one image you consider your result before finishing. Fix the review's major findings; do not act on minor ones.
-- When the request is satisfied (or cannot be), end the reply with a final line "state: done v<N> <one-line reason>"; otherwise end it with "state: continue v<N> <what you will do next>". v<N> is the image that is your current result.`,
-};
-
-const plural = (n: number) => `${n} candidate${n === 1 ? "" : "s"}`;
-const orchestratorPrompt = (mode: StudioMode, defaults: StudioDefaults, exploreModels = false) =>
-  `${CORE.replace("{EDIT_MP}", String(defaults.editMegapixels))}${INTERACTION[mode].replace("{CANDIDATES}", `Make ${plural(defaults.generateCandidates)} per generate and ${plural(defaults.editCandidates)} per edit unless the user asks for more (options, variations, a number).`)}${exploreModels && mode === "autonomous" ? "\n- Model exploration is on: you may try other models from the lists when they plausibly serve the request better; say why." : ""}`;
-
-const FILES = (dir: string) => `Working folder: ${dir}
-- bash, read, write and edit_file work there (it is the current directory); file paths outside it are refused. Use it for scripts, SVG, notes and intermediate files.
-- Call export_image and import_image as tools, not shell commands. export_image writes an image (vN) there as a PNG; import_image brings a file back as a new image, or composites it over an image (over: vN), e.g. an SVG with text or shapes.
-- Each bash call is a fresh shell starting in this folder (cd does not carry over).
-- Python: use \`python\` for scripts. Studio supplies the dedicated venv at ${PYTHON_PROJECT}/.venv, already on PATH with numpy, pillow (PIL), opencv (cv2, headless), scipy and scikit-image; no activation is needed. Keep this environment and its locked packages unchanged unless the user asks to modify dependencies. If \`python\` or a supplied package is missing, report incomplete Studio setup (\`npm run tools:python\`, then restart Studio), rather than switching to system Python.
-- Node: require("sharp") works in node scripts run from this folder (it renders SVG too). exiftool is installed. No ImageMagick.
-- Fonts for SVG text: DejaVu Sans/Serif/Mono, Liberation Sans/Serif/Mono, Ubuntu, Cantarell, Noto (many scripts). Name one of these in font-family; others fall back.
-- Prefer the image tools for image work; use files and scripts for what they cannot do (exact text and graphics, batch work, measurements).`;
-
-type Box = { x: number; y: number; w: number; h: number };
-
-/**
- * JPEG preview for the model; `outline` (source pixels) is drawn as a yellow box, or for a painted region as
- * translucent yellow paint, so the model sees exactly what a region covers. Exported for the portfolio
- * driver's review batch, which sends the judge the same image blocks the review tool does.
- */
-export async function preview(png: Buffer, maxSide: number, crop?: Box, outline?: Box & { strokes?: Region["strokes"] }, grid = false) {
-  let src = png;
-  if (crop) src = await sharp(png).extract({ left: crop.x, top: crop.y, width: crop.w, height: crop.h }).png().toBuffer();
-  if (grid) {
-    // Coordinate grid in image pixels (labels on the top and left edges), so the model can read positions.
-    const meta = await sharp(src).metadata();
-    const W = meta.width!, H = meta.height!, x0 = crop?.x ?? 0, y0 = crop?.y ?? 0;
-    const k = Math.max(W, H) / maxSide; // source px per preview px
-    const step = [5, 10, 20, 25, 50, 100, 200, 250, 500].find((s) => Math.max(W, H) / s <= 12) ?? 1000;
-    const fs = 13 * k;
-    let g = "";
-    for (let x = Math.ceil(x0 / step) * step; x < x0 + W; x += step)
-      g += `<line x1="${x - x0}" y1="0" x2="${x - x0}" y2="${H}"/><text x="${x - x0 + 2 * k}" y="${fs}">${x}</text>`;
-    for (let y = Math.ceil(y0 / step) * step; y < y0 + H; y += step)
-      g += `<line x1="0" y1="${y - y0}" x2="${W}" y2="${y - y0}"/><text x="${2 * k}" y="${y - y0 - 2 * k}">${y}</text>`;
-    const svg = `<svg width="${W}" height="${H}" xmlns="http://www.w3.org/2000/svg"><g stroke="#00e5ff" stroke-opacity="0.55" stroke-width="${k}" fill="#00e5ff" font-family="sans-serif" font-size="${fs}" paint-order="stroke">${g}</g></svg>`;
-    src = await sharp(src).composite([{ input: Buffer.from(svg), left: 0, top: 0 }]).png().toBuffer();
-  }
-  if (outline) {
-    const meta = await sharp(src).metadata();
-    const ox = outline.x - (crop?.x ?? 0), oy = outline.y - (crop?.y ?? 0);
-    const sw = Math.max(2, Math.round((3 * Math.max(meta.width!, meta.height!)) / maxSide));
-    const ox0 = crop?.x ?? 0, oy0 = crop?.y ?? 0;
-    const shape = outline.strokes?.length
-      ? `<g fill="none" stroke="#ffd400" stroke-linecap="round" stroke-linejoin="round" opacity="0.45">${outline.strokes
-          .map((s) => {
-            const pts = s.points.length === 1 ? [s.points[0]!, [s.points[0]![0] + 0.01, s.points[0]![1]]] : s.points;
-            return `<polyline points="${pts.map(([x, y]) => `${x - ox0},${y - oy0}`).join(" ")}" stroke-width="${2 * s.r}"/>`;
-          })
-          .join("")}</g>`
-      : `<rect x="${ox}" y="${oy}" width="${outline.w}" height="${outline.h}" fill="none" stroke="#ffd400" stroke-width="${sw}"/>`;
-    const svg = `<svg width="${meta.width}" height="${meta.height}" xmlns="http://www.w3.org/2000/svg">${shape}</svg>`;
-    src = await sharp(src).composite([{ input: Buffer.from(svg), left: 0, top: 0 }]).png().toBuffer();
-  }
-  const jpg = await sharp(src).resize(maxSide, maxSide, { fit: "inside", withoutEnlargement: false }).flatten({ background: "#808080" }).jpeg({ quality: 90 }).toBuffer();
-  return { type: "image" as const, data: jpg.toString("base64"), mimeType: "image/jpeg" };
 }
 
 export class StudioAgent {
@@ -235,19 +98,16 @@ export class StudioAgent {
     const store = this.store;
     const renderer = this.renderer;
 
-    const imageOp = async (taskId: string, make: () => Omit<ImageOp, "id" | "createdAt" | "status" | "candidates">, onState: (s: string) => void) => {
-      let op = store.opForTask(taskId);
-      if (op?.status === "done") return op; // receipt: a resumed call does not render again
-      op ??= store.addOp(make());
-      if (this.renderBudget && !this.renderBudget.take(op.n)) {
-        // In-turn cap (plan §9): refuse the render so the orchestrator can finish within its other caps.
-        op.status = "failed";
-        op.error = `render budget exhausted (${this.renderBudget.max} candidate images per run); finish with what you have and answer with the state: line`;
-        store.save();
-        return op;
-      }
-      return renderer.run(op, onState);
-    };
+    const imageOp = (taskId: string, make: () => Omit<ImageOp, "id" | "idempotencyKey" | "createdAt" | "status" | "candidates">, onState: (s: string) => void) =>
+      runImageOp(
+        { store, renderer, budget: this.renderBudget },
+        taskId,
+        make,
+        {
+          onState,
+          exhaustedSuffix: "; finish with what you have and answer with the state: line",
+        },
+      );
 
     const opResult = async (op: ImageOp): Promise<ToolExecutionResult> => {
       if (op.status !== "done") {
@@ -270,7 +130,7 @@ export class StudioAgent {
       return { output: [{ type: "text", text }, ...images], details: { opId: op.id, candidates: op.candidates, model: op.model, kind: op.kind } };
     };
 
-    const seedFor = (model: string, seed?: number) => seed ?? store.state.modelParams[model]?.seed ?? Math.floor(Math.random() * 2 ** 31);
+    const seed = (model: string, s?: number) => seedFor(store, model, s);
     // Tool argument, else the user's setting for the model, else on for FLUX.3 klein (trained on enhanced prompts)
     // and Ideogram 4 (trained on JSON captions only).
     const enhance = (model: string, arg?: boolean) => enhanceFor(catalog, store.state.modelParams[model], model, arg);
@@ -332,7 +192,7 @@ export class StudioAgent {
             model,
             prompt: args.prompt,
             n: args.n ?? setup.defaults.generateCandidates,
-            seed: seedFor(model, args.seed),
+            seed: seed(model, args.seed),
             references: checkRefs(args.references),
             // No size = 1024×1024, or the aspect ratio Qwen's or Ideogram's enhancer picks for the content.
             ...(args.width || args.height ? { width: args.width ?? 1024, height: args.height ?? 1024 } : {}),
@@ -389,7 +249,7 @@ export class StudioAgent {
             prompt: args.instruction,
             n: args.n ?? setup.defaults.editCandidates,
             pixels: Math.round((args.megapixels ?? setup.defaults.editMegapixels) * 1024 * 1024),
-            seed: seedFor(model, args.seed),
+            seed: seed(model, args.seed),
             source: args.image,
             regions,
             references: checkRefs(args.references),
@@ -492,7 +352,7 @@ export class StudioAgent {
         const desc = Object.entries(a).map(([k, v]) => `${k} ${v}`).join(", ");
         if (!desc) throw new Error("adjust needs at least one setting");
         const op = await cpuOp(String(api.taskId), image, regions, "adjust", desc, a, async (src) => {
-          const r = adjustImage(src, shapesOf(regions), a);
+          const r = await pixelPool().run("adjust", src, shapesOf(regions), a);
           return { out: r.out, crops: [r.crop] };
         });
         return opResult(op);
@@ -514,7 +374,7 @@ export class StudioAgent {
         const so = args.source_offset && pairsOf("source_offset", [args.source_offset], 1, 1)[0];
         const params: Record<string, unknown> = { automatic: !so };
         const op = await cpuOp(String(api.taskId), args.image, regions, "clone", so ? "clone from the given offset" : "clone, automatic source", params, async (src) => {
-          const r = cloneImage(src, shapesOf(regions), so ? { dx: -so[0], dy: -so[1] } : undefined);
+          const r = await pixelPool().run("clone", src, shapesOf(regions), so ? { dx: -so[0], dy: -so[1] } : undefined);
           params.source_offset = [-r.offset.dx, -r.offset.dy]; // saved with the op when it finishes
           return { out: r.out, crops: [r.crop] };
         });
@@ -545,7 +405,7 @@ export class StudioAgent {
         const to = sp?.to ?? argTo;
         if (!from || !to || from.length !== to.length) throw new Error("warp needs line, or from and to with the same number of points");
         const op = await cpuOp(String(api.taskId), args.image, regions, "warp", line ? `straighten ${JSON.stringify(line)}` : `warp ${JSON.stringify(from)} -> ${JSON.stringify(to)}`, { from, to }, async (src) => {
-          const r = warpImage(src, shapesOf(regions), from, to);
+          const r = await pixelPool().run("warp", src, shapesOf(regions), from, to);
           return { out: r.out, crops: [r.crop] };
         });
         return opResult(op);
@@ -752,20 +612,7 @@ export class StudioAgent {
             // In autonomous mode the judge always sees the run's original instruction verbatim, not the
             // model's paraphrase; the driver holds one instruction for the whole run.
             const request = this.mode === "autonomous" ? (this.request ?? args.request) : args.request;
-            const content: ({ type: "text"; text: string } | Awaited<ReturnType<typeof preview>>)[] = [{ type: "text", text: `User request: ${request}` }];
-            const shown = new Set<string>();
-            for (const id of args.images) {
-              const v = store.version(id);
-              if (!v) throw new Error(`unknown image ${id}`);
-              const parent = v.parent ? store.version(v.parent) : undefined;
-              if (parent && !shown.has(parent.id) && !args.images.includes(parent.id)) {
-                shown.add(parent.id);
-                content.push({ type: "text", text: `${parent.id} (source image the next one was edited from; for comparison only):` }, await preview(readFileSync(store.assetPath(parent.sha)), 1024));
-              }
-              const op = v.opId ? store.op(v.opId) : undefined;
-              const where = op?.kind === "edit" && op.regions.length ? ` Edited areas (x,y,w,h in pixels of ${v.width}×${v.height}): ${op.regions.map((r) => `${r.x},${r.y},${r.w},${r.h}`).join("; ")}.` : "";
-              content.push({ type: "text", text: `${id} (to review).${where}` }, await preview(readFileSync(store.assetPath(v.sha)), 1024));
-            }
+            const content = await buildJudgeContent(store, request, args.images, { includeParents: true });
             const conv = (await api.conversation(childId, context))!;
             const sub = await conv.submit({ type: "input", requestId: `review:${api.taskId}`, content }, context);
             const t0 = Date.now();
@@ -783,7 +630,7 @@ export class StudioAgent {
     const registry = createRegistry();
     registry.install(defineExtension({ name: "image-core", sections: [section("orchestrator", () => orchestratorPrompt(this.mode, setup.defaults, this.exploreModels), { tag: false })], tools: [generate, edit, heal, adjust, cloneTool, warpTool, inspect, markRegion] }));
     registry.install(review);
-    registry.install(defineExtension({ name: "files", sections: [section("files", () => FILES(files.dir), { tag: false })], tools: [...files.tools, importImage, exportImage] }));
+    registry.install(defineExtension({ name: "files", sections: [section("files", () => filesPrompt(files.dir), { tag: false })], tools: [...files.tools, importImage, exportImage] }));
     this.storage = await openNodeSqliteStorage(resolve(store.dir, "harness.sqlite"));
     this.judge = judge;
     this.judgeApi = judgeApi;
@@ -985,42 +832,6 @@ const RUN_FAILURE_TEXT: Record<string, string> = {
 function runFailureText(reason: string, detail?: string): string {
   const base = RUN_FAILURE_TEXT[reason] ?? `The run ended without an answer (${reason}).`;
   return detail ? `${base} ${detail}` : base;
-}
-
-/** Parse a grounding answer ({"bbox_2d": [x1, y1, x2, y2]}, 0-1000 grid — Qwen also answers with a list of
- * labelled matches, often fenced) into padded, clamped image pixels (AGENTS.md: model coordinates are
- * approximate). Uses the first match; undefined when the text holds no usable box. */
-export function groundBox(text: string, width: number, height: number): Rect | undefined {
-  const parse = (s: string) => {
-    try {
-      return JSON.parse(s) as unknown;
-    } catch {
-      return undefined;
-    }
-  };
-  const objects: unknown[] = [];
-  const arr = text.indexOf("[");
-  if (arr >= 0) {
-    const parsed = parse(text.slice(arr, text.lastIndexOf("]") + 1));
-    // Only a list of objects counts as the list form; a bare {"bbox_2d": [..]} also matches "[" here.
-    if (Array.isArray(parsed) && parsed.some((o) => o && typeof o === "object")) objects.push(...parsed);
-  }
-  if (objects.length === 0) {
-    const o = parse(text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1));
-    if (o) objects.push(o);
-  }
-  for (const o of objects) {
-    if (!o || typeof o !== "object") continue;
-    const b = (o as { bbox_2d?: unknown }).bbox_2d;
-    if (!Array.isArray(b) || b.length !== 4 || b.some((n) => typeof n !== "number" || !Number.isFinite(n))) continue;
-    const [x1, y1, x2, y2] = b as number[];
-    if (x2 <= x1 || y2 <= y1) continue;
-    const px = (v: number, size: number) => Math.round((v / 1000) * size);
-    const pad = Math.max(4, Math.round(0.02 * Math.max(width, height)));
-    const cx = Math.max(0, px(x1, width) - pad), cy = Math.max(0, px(y1, height) - pad);
-    return { x: cx, y: cy, w: Math.min(width, px(x2, width) + pad) - cx, h: Math.min(height, px(y2, height) + pad) - cy };
-  }
-  return undefined;
 }
 
 function textOf(m: unknown): string {

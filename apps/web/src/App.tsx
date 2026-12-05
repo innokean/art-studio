@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { assetUrl, fetchChat, fetchState, hideVersions, interruptSpeech, resetChat, saveSettings, scoreImage, sendChat, stop, transcribe, upload, type ChatView, type ModelParams, type StateSnapshot, type ThinkingLevel, type UpscaleBack, type VoiceEvent, type VoiceSettings } from "./api";
 import { ChatPanel } from "./chat/ChatPanel";
 import { CandidateStrip } from "./workspace/CandidateStrip";
@@ -8,6 +8,7 @@ import { isTyping, Workspace } from "./workspace/Workspace";
 import { micUnavailable, Recording, SpeechPlayer } from "./voice";
 
 const EMPTY_CHAT: ChatView = { items: [], busy: false, tools: [] };
+const MAX_LOADED_IMAGES = 4;
 
 export function App() {
   const [state, setState] = useState<StateSnapshot | null>(null);
@@ -27,6 +28,14 @@ export function App() {
 
   const known = useRef<Set<string> | null>(null);
   const pollNow = useRef<() => void>(() => {});
+  const pollSeq = useRef(0);
+  const appliedSeq = useRef(0);
+  const stateEtag = useRef<string | undefined>(undefined);
+  const chatEtag = useRef<string | undefined>(undefined);
+  const lastBusy = useRef(false);
+  const sendingRef = useRef(false);
+  const inFlightImages = useRef(new Set<string>());
+  const imageOrder = useRef<string[]>([]);
 
   /** Merge a server snapshot: regions and the label counter on every poll (the model can create regions via
    * mark_region), model/current image on first load; later jump to new candidates. */
@@ -49,24 +58,33 @@ export function App() {
     if (firstCandidate) setCurrentImageId(firstCandidate.id);
   }, []);
 
-  // Poll the server: fast while the agent works, slow when idle.
+  // Poll the server with ETag + sequence guard: skips unchanged payloads and ignores stale out-of-order responses.
   useEffect(() => {
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const tick = async () => {
       clearTimeout(timer);
-      let busy = false;
+      const seq = ++pollSeq.current;
       try {
-        const [s, c] = await Promise.all([fetchState(), fetchChat()]);
-        if (stopped) return;
-        applyState(s);
-        setChat(c);
-        busy = c.busy;
+        const [sRes, cRes] = await Promise.all([fetchState(stateEtag.current), fetchChat(chatEtag.current)]);
+        if (stopped || seq < appliedSeq.current) return;
+        appliedSeq.current = seq;
+        stateEtag.current = sRes.etag;
+        chatEtag.current = cRes.etag;
+        if (sRes.data !== null) applyState(sRes.data);
+        if (cRes.data !== null) {
+          setChat(cRes.data);
+          lastBusy.current = cRes.data.busy;
+        }
         setError(null);
       } catch {
-        if (!stopped) setError("Studio server not reachable (npm start / npm run server).");
+        if (!stopped && seq >= appliedSeq.current) {
+          setError("Studio server not reachable (npm start / npm run server).");
+        }
       }
-      if (!stopped) timer = setTimeout(tick, busy ? 700 : 2500);
+      if (!stopped && seq === pollSeq.current) {
+        timer = setTimeout(tick, lastBusy.current ? 700 : 2500);
+      }
     };
     pollNow.current = () => void tick();
     void tick();
@@ -76,14 +94,40 @@ export function App() {
     };
   }, [applyState]);
 
-  // Load the current image at full resolution (thumbnails come from the server).
+  // Load the current image at full resolution (thumbnails come from the server), deduplicating in-flight loads
+  // and keeping a small LRU of decoded full-resolution images.
+  const currentVersion = useMemo(
+    () => state?.versions.find((x) => x.id === currentImageId) ?? null,
+    [state?.versions, currentImageId],
+  );
   useEffect(() => {
-    const v = state?.versions.find((x) => x.id === currentImageId);
-    if (!v || loaded[v.id]) return;
-    imageFromUrl(v.id, assetUrl(v.sha), `${v.id} · ${v.name}`)
-      .then((img) => setLoaded((l) => ({ ...l, [img.id]: img })))
-      .catch(() => setNotice(`Could not load ${v.id}.`));
-  }, [currentImageId, state, loaded]);
+    if (!currentVersion) return;
+    const { id, sha, name } = currentVersion;
+    if (loaded[id]) {
+      imageOrder.current = [...imageOrder.current.filter((x) => x !== id), id];
+      return;
+    }
+    if (inFlightImages.current.has(id)) return;
+    inFlightImages.current.add(id);
+    imageFromUrl(id, assetUrl(sha), `${id} · ${name}`)
+      .then((img) => {
+        imageOrder.current = [...imageOrder.current.filter((x) => x !== img.id), img.id];
+        setLoaded((prev) => {
+          const next = { ...prev, [img.id]: img };
+          while (imageOrder.current.length > MAX_LOADED_IMAGES) {
+            const evict = imageOrder.current.find((x) => x !== img.id && x !== currentImageId);
+            if (!evict) break;
+            imageOrder.current = imageOrder.current.filter((x) => x !== evict);
+            delete next[evict];
+          }
+          return next;
+        });
+      })
+      .catch(() => setNotice(`Could not load ${id}.`))
+      .finally(() => {
+        inFlightImages.current.delete(id);
+      });
+  }, [currentVersion, currentImageId, loaded]);
 
   const uploadAll = useCallback(async (files: File[]) => {
     const ids: string[] = [];
@@ -296,9 +340,15 @@ export function App() {
   );
 
   async function send(override?: string) {
-    const text = (override ?? composerText).trim();
+    if (sendingRef.current) return;
+    const rawText = override ?? composerText;
+    const text = rawText.trim();
     if (!text) return;
+    sendingRef.current = true;
+    const sentChipIds = new Set(chips);
+    const sentRefs = new Set(refs);
     const attached = chips.flatMap((id) => regions.filter((r) => r.id === id));
+    const refsToSend = [...refs];
     try {
       const sent = await sendChat({
         // Idempotency key: a retried POST must not submit the message twice. Not crypto.randomUUID(), which
@@ -308,11 +358,8 @@ export function App() {
         image: currentImageId,
         model,
         regions: attached.map((r) => ({ label: r.label, version: r.imageId, ...r.rect, note: r.note, ...(r.strokes ? { strokes: r.strokes } : {}), ...(r.synced ? {} : { fresh: true }) })),
-        references: refs,
+        references: refsToSend,
       });
-      // The server may have given a fresh region another label (mark_region took it meanwhile): use the stored ones.
-      // A poll during the POST may already have added the stored region as a server region; keep only the local one.
-      // (An unsent local region with the same label is relabelled by the next poll's merge.)
       const stored = new Map(attached.map((a, i) => [a.id, sent.regions[i] ?? a.label]));
       const labels = new Set([...stored.values()].map((l) => l.toLowerCase()));
       setRegions((rs) =>
@@ -322,12 +369,18 @@ export function App() {
           return r.synced && labels.has(r.label.toLowerCase()) ? [] : [r];
         }),
       );
-      setComposerText("");
-      setChips([]);
-      setRefs([]);
+      if (override === undefined) {
+        setComposerText((cur) => (cur === rawText ? "" : cur));
+      } else {
+        setComposerText((cur) => (cur === composerText ? "" : cur));
+      }
+      setChips((cs) => cs.filter((id) => !sentChipIds.has(id)));
+      setRefs((rs) => rs.filter((id) => !sentRefs.has(id)));
       pollNow.current();
     } catch (e) {
       setError(String((e as Error).message));
+    } finally {
+      sendingRef.current = false;
     }
   }
 
@@ -349,6 +402,9 @@ export function App() {
     }
   }
 
+  const loadedImages = useMemo(() => Object.values(loaded), [loaded]);
+  const handleLoadFiles = useCallback((files: File[]) => void loadFiles(files), [loadFiles]);
+
   return (
     <div className="app">
       <header className="topbar">
@@ -362,7 +418,7 @@ export function App() {
       <main className="panes" ref={panesRef}>
         <div className="pane pane-workspace" style={{ flexBasis: `${split}%` }}>
           <Workspace
-            images={Object.values(loaded)}
+            images={loadedImages}
             currentImageId={currentImageId}
             regions={regions}
             selectedRegionId={selectedRegionId}
@@ -370,7 +426,7 @@ export function App() {
             onCreateRegion={createRegion}
             onUpdateRegion={updateRegion}
             onDeleteRegion={deleteRegion}
-            onLoadFiles={(files) => void loadFiles(files)}
+            onLoadFiles={handleLoadFiles}
             strip={
               <CandidateStrip
                 versions={state?.versions ?? []}
@@ -415,6 +471,7 @@ export function App() {
             mic={mic}
             micUnavailable={canListen ? micUnavailable() : null}
             onVoiceChange={(v) => {
+              appliedSeq.current = ++pollSeq.current; // ignore in-flight polls started before this toggle
               setState((s) => s && { ...s, voice: { ...s.voice, ...v } }); // show the change now; the next poll confirms it
               void applySettings({ voice: v });
             }}

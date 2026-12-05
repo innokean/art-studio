@@ -94,6 +94,8 @@ export interface ImageOp {
   jobId?: string;
   /** Persisted before submission; unique even when fresh state restarts the visible op counter. Absent on legacy ops. */
   idempotencyKey?: string;
+  /** Exact /api/tasks body persisted before submission so resume never re-enhances or changes the idempotency payload. */
+  submittedTask?: Record<string, unknown>;
   /** Rewrite the prompt with the model's prompt enhancer before rendering (the backend runs it). */
   enhance?: boolean;
   /** The enhancer's result; reused when a resumed op renders again. */

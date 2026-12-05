@@ -19,13 +19,28 @@ try {
   console.error(`studio: ${(e as Error).message}`);
   process.exit(1);
 }
-startHttp(s, { port: studio.port, host: studio.host, ...(studio.https ? { tls: selfSignedTls(studio.dataDir, studio.host) } : {}) });
+const server = startHttp(s, {
+  port: studio.port,
+  host: studio.host,
+  devPort: studio.devPort,
+  extraHosts: studio.extraHosts,
+  ...(studio.https ? { tls: selfSignedTls(studio.dataDir, studio.host) } : {}),
+});
 
 let stopping = false;
 async function shutdown() {
-  if (stopping) return;
+  if (stopping) {
+    console.error("studio: forcing exit");
+    process.exit(130);
+  }
   stopping = true;
   console.log("studio: shutting down");
+  const timer = setTimeout(() => {
+    console.error("studio: shutdown timed out after 10s, forcing exit");
+    process.exit(1);
+  }, 10_000);
+  timer.unref();
+  server.close();
   await s.close().catch(() => {});
   process.exit(0);
 }

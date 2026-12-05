@@ -7,7 +7,7 @@ import { createNodePhotonImages } from "@earendil-works/pi-durable/images/node";
 import { createCodingTools } from "@earendil-works/pi-durable/tools";
 import { repoRoot } from "../config.ts";
 
-/** uv project with the assistant's Python packages (tools/python; `npm run tools:python` creates the venv). */
+/** uv project with the assistant's Python packages (tools/python; `npm run setup -- python` creates the venv). */
 export const PYTHON_PROJECT = resolve(repoRoot, "tools/python");
 export const AGENT_SHELL = resolve(repoRoot, "tools/agent-shell");
 

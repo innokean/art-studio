@@ -3,9 +3,10 @@
  * main.ts (HTTP + static UI) and the CLI both call openStudio(); neither wires engines itself.
  */
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, rmSync, unlinkSync, writeSync } from "node:fs";
 import { resolve } from "node:path";
 import { rasterToPng, toRaster } from "@editor/imaging/pixels.ts";
+import { pixelPool } from "@editor/imaging/pool.ts";
 import type { StateSnapshot, VoiceSettings } from "@editor/schema";
 import { BackendClient, catalogOf, chatModelIdFor, loadEnhancePrompts, type Catalog, type RegistryView } from "../backend.ts";
 import { loadStudioConfig, type StudioDefaults } from "../config.ts";
@@ -266,37 +267,65 @@ export class Studio {
     return v;
   }
 
-  /** Close agent, release single-client exclusivity on model-service, and remove the local dataDir lock. */
+  /** Close agent, cancel active model-service tasks, close pixel pool, release exclusivity, and remove the local dataDir lock. */
   async close(): Promise<void> {
     clearInterval(this.poll);
     this.voice.close();
     await this.stopLive?.().catch(() => {});
     try {
+      await this.renderer.cancelCurrent().catch(() => {});
+      await this.backend.cancelClientTasks().catch(() => {});
       await this.agent.close();
     } finally {
-      await this.backend.release().catch(() => {});
+      await pixelPool().close().catch(() => {});
+      const rel = await this.backend.release().catch(() => null);
+      if (rel && !rel.released && rel.reason) {
+        console.warn(`studio: model-service client lock not released (${rel.reason})`);
+      }
       rmSync(this.lockFile, { force: true });
     }
   }
 }
 
-/** Single-instance lock per data dir: two studios on one store would interleave its writes. */
+/** Single-instance lock per data dir using atomic O_CREAT|O_EXCL: two studios on one store would interleave its writes. */
 function takeLock(dataDir: string): string {
   const lockFile = resolve(dataDir, "studio.pid");
   mkdirSync(dataDir, { recursive: true });
-  if (existsSync(lockFile)) {
-    const other = Number(readFileSync(lockFile, "utf8"));
-    let alive = false;
+  for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      process.kill(other, 0);
-      alive = other !== process.pid;
+      const fd = openSync(lockFile, "wx");
+      try {
+        writeSync(fd, String(process.pid));
+      } finally {
+        closeSync(fd);
+      }
+      return lockFile;
     } catch (e) {
-      alive = (e as NodeJS.ErrnoException).code === "EPERM";
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      let other = NaN;
+      try {
+        other = Number(readFileSync(lockFile, "utf8").trim());
+      } catch {
+        continue; // lock vanished between EEXIST and read; retry
+      }
+      let alive = false;
+      if (Number.isInteger(other) && other > 0) {
+        try {
+          process.kill(other, 0);
+          alive = other !== process.pid;
+        } catch (ke) {
+          alive = (ke as NodeJS.ErrnoException).code === "EPERM";
+        }
+      }
+      if (alive) throw new Error(`another studio is using ${dataDir} (pid ${other}); stop it first.`);
+      try {
+        unlinkSync(lockFile);
+      } catch {
+        // another process may have removed or replaced it; retry
+      }
     }
-    if (alive) throw new Error(`another studio is using ${dataDir} (pid ${other}); stop it first.`);
   }
-  writeFileSync(lockFile, String(process.pid));
-  return lockFile;
+  throw new Error(`could not acquire lock on ${dataDir}`);
 }
 
 /** Resolve a model-service LLM by profile id or bound OpenAI chat model id. */
@@ -334,6 +363,7 @@ export async function openStudio(opts: OpenStudioOptions = {}): Promise<Studio> 
     const judgeName = opts.judge ?? cfg.judge;
     const judge = judgeName && judgeName !== "none" ? llmOf(reg, judgeName, "judge") : orchestrator;
     const renderer = new Renderer(store, backend, catalog, loadEnhancePrompts(cfg.prompts), sessionId);
+    await renderer.reconcileInterrupted();
     const agent = new StudioAgent(store, renderer);
     await agent.open(
       {

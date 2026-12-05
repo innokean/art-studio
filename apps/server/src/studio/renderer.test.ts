@@ -6,7 +6,9 @@ import { join } from "node:path";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import sharp from "sharp";
-import { catalogOf, type BackendClient, type RegistryView, type TaskView } from "../backend.ts";
+import { BackendError, catalogOf, withRetry503, type BackendClient, type RegistryView, type TaskView } from "../backend.ts";
+import { RenderBudget } from "./budget.ts";
+import { runImageOp } from "./ops.ts";
 import { Renderer, samplingOverrides } from "./renderer.ts";
 import { StudioStore } from "./store.ts";
 
@@ -217,6 +219,162 @@ test("fresh state at the same path gets a new idempotency key; lost submission r
     assert.equal(fresh.status, "cancelled", fresh.error);
     assert.equal(fresh.jobId, "task-2");
     assert.equal(tasks.size, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resume reuses persisted submittedTask without re-running prompt enhancer, and ackTask runs after import", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "studio-renderer-enh-"));
+  try {
+    const reg: RegistryView = {
+      ...sampleRegistry,
+      endpoints: {
+        ...sampleRegistry.endpoints,
+        roles: { "enhance:qwen-t2i": "qwen3.8" },
+      },
+    };
+    const png = await sharp({ create: { width: 64, height: 64, channels: 4, background: { r: 20, g: 120, b: 220, alpha: 1 } } }).png().toBuffer();
+    const rSha = createHash("sha256").update(png).digest("hex");
+    let chatCalls = 0;
+    let submitCalls = 0;
+    let failFirstSubmit = true;
+    const acked: string[] = [];
+    const seenPrompts: string[] = [];
+
+    const backend = {
+      chat: async () => {
+        chatCalls++;
+        return JSON.stringify({ choices: [{ message: { content: JSON.stringify({ rewritten_prompt: `enhanced-${chatCalls}` }) } }] });
+      },
+      submitTask: async (body: Record<string, unknown>) => {
+        submitCalls++;
+        seenPrompts.push(String(body.prompt));
+        if (failFirstSubmit) {
+          failFirstSubmit = false;
+          throw new Error("submit response lost");
+        }
+        return {
+          id: "task-enh-1",
+          state: "committed",
+          error: null,
+          result: { recipe: "qwen-image-21", width: 64, height: 64, sample: {}, images: [{ seed: 1, blob: rSha, renderMs: 50 }] },
+        } satisfies TaskView;
+      },
+      getBlob: async () => png,
+      ackTask: async (id: string) => {
+        acked.push(id);
+        return { acked: true };
+      },
+    } as unknown as BackendClient;
+
+    const catalog = catalogOf(reg);
+    const store = new StudioStore(dir);
+    const renderer = new Renderer(store, backend, catalog, { "qwen-t2i": "sys" }, "sess");
+    const op = store.addOp({ kind: "generate", model: "qwen-image-21", prompt: "a lamp", n: 1, seed: 1, regions: [], enhance: true });
+    await renderer.run(op);
+    assert.equal(op.status, "failed");
+    assert.equal(chatCalls, 1);
+    assert.ok(op.submittedTask, "submittedTask must be persisted before submitTask");
+
+    // Resume: must NOT rerun prompt enhancer, must send exact same prompt, and must ack after import.
+    await renderer.run(op);
+    assert.equal(op.status, "done", op.error);
+    assert.equal(chatCalls, 1, "enhancer must not run again on resume");
+    assert.equal(submitCalls, 2);
+    assert.deepEqual(seenPrompts, ["enhanced-1", "enhanced-1"]);
+    assert.deepEqual(acked, ["task-enh-1"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("cancelCurrent aborts prompt enhancement before submitTask is ever called", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "studio-renderer-cancel-"));
+  try {
+    const reg: RegistryView = {
+      ...sampleRegistry,
+      endpoints: { ...sampleRegistry.endpoints, roles: { "enhance:qwen-t2i": "qwen3.8" } },
+    };
+    let submitCalled = false;
+    let enhanceStarted!: () => void;
+    const ready = new Promise<void>((r) => {
+      enhanceStarted = r;
+    });
+    const backend = {
+      chat: async (_body: Record<string, unknown>, opts?: { signal?: AbortSignal }) => {
+        enhanceStarted();
+        return new Promise<string>((_resolve, reject) => {
+          opts?.signal?.addEventListener("abort", () => reject(opts.signal!.reason ?? new Error("aborted")), { once: true });
+        });
+      },
+      submitTask: async () => {
+        submitCalled = true;
+        throw new Error("should not submit after cancel");
+      },
+    } as unknown as BackendClient;
+
+    const store = new StudioStore(dir);
+    const renderer = new Renderer(store, backend, catalogOf(reg), { "qwen-t2i": "sys" }, "sess");
+    const op = store.addOp({ kind: "generate", model: "qwen-image-21", prompt: "a tree", n: 1, seed: 1, regions: [], enhance: true });
+    const running = renderer.run(op);
+    await ready;
+    const cancelledId = await renderer.cancelCurrent();
+    assert.equal(cancelledId, op.id);
+    await running;
+    assert.equal(op.status, "cancelled");
+    assert.equal(submitCalled, false, "submitTask must not run after cancelling during prepare");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("withRetry503 retries resource_busy using retryAfterMs and runImageOp does not double-count budget on resume", async () => {
+  let attempts = 0;
+  const val = await withRetry503(async () => {
+    attempts++;
+    if (attempts === 1) throw new BackendError(503, "busy", { type: "resource_busy", retryAfterMs: 10 });
+    return "ok";
+  });
+  assert.equal(val, "ok");
+  assert.equal(attempts, 2);
+
+  // Budget non-double-count on resume:
+  const dir = mkdtempSync(join(tmpdir(), "studio-budget-resume-"));
+  try {
+    const png = await sharp({ create: { width: 32, height: 32, channels: 4, background: { r: 10, g: 20, b: 30, alpha: 1 } } }).png().toBuffer();
+    const rSha = createHash("sha256").update(png).digest("hex");
+    let fail = true;
+    const backend = {
+      submitTask: async () => {
+        if (fail) {
+          fail = false;
+          throw new Error("transient");
+        }
+        return {
+          id: "t-b1",
+          state: "committed",
+          error: null,
+          result: { recipe: "qwen-image-21", width: 32, height: 32, sample: {}, images: [{ seed: 1, blob: rSha, renderMs: 5 }] },
+        } satisfies TaskView;
+      },
+      getBlob: async () => png,
+      ackTask: async () => ({ acked: true }),
+    } as unknown as BackendClient;
+
+    const store = new StudioStore(dir);
+    const renderer = new Renderer(store, backend, catalogOf(sampleRegistry), {}, "sess");
+    const budget = new RenderBudget(1);
+    const make = () => ({ kind: "generate" as const, taskId: "task-x", model: "qwen-image-21", prompt: "cube", n: 1, seed: 1, regions: [] });
+
+    const first = await runImageOp({ store, renderer, budget }, "task-x", make);
+    assert.equal(first.status, "failed");
+    assert.equal(budget.spent, 1);
+
+    // Resuming the same taskId must NOT charge budget again!
+    const second = await runImageOp({ store, renderer, budget }, "task-x", make);
+    assert.equal(second.status, "done", second.error);
+    assert.equal(budget.spent, 1);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

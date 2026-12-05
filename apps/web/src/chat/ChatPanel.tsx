@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type DragEvent, type KeyboardEvent } from "react";
+import { memo, useEffect, useRef, useState, type DragEvent, type KeyboardEvent } from "react";
 import { assetUrl, thumbUrl, type ChatItem, type ChatView, type ImageOp, type ModelParams, type ThinkingLevel, type UpscaleBack, type Version, type VoiceSettings, type VoiceState } from "../api";
 import { imageFiles, type Region } from "../workspace/model";
 
@@ -119,7 +119,7 @@ function OpDetails({ op }: { op: ImageOp }) {
   );
 }
 
-function ToolCard({ item, versions, ops, onSelectImage }: { item: ChatItem; versions: Version[]; ops: ImageOp[]; onSelectImage: (id: string) => void }) {
+const ToolCard = memo(function ToolCard({ item, versions, ops, onSelectImage }: { item: ChatItem; versions: Version[]; ops: ImageOp[]; onSelectImage: (id: string) => void }) {
   const t = item.tool!;
   const args = t.args ?? {};
   const candidates = t.details?.candidates ?? [];
@@ -173,7 +173,7 @@ function ToolCard({ item, versions, ops, onSelectImage }: { item: ChatItem; vers
       )}
     </article>
   );
-}
+});
 
 function Thinking({ text, open }: { text: string; open?: boolean }) {
   return (

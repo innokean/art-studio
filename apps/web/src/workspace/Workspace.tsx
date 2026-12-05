@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
 import Konva from "konva";
 import type { KonvaEventObject } from "konva/lib/Node";
 import type { Box } from "konva/lib/shapes/Transformer";
@@ -82,7 +82,7 @@ export function isTyping(target: EventTarget | null): boolean {
 /** Megapixels, one decimal; pixel counts below 0.1 MP stay in pixels. */
 const mp = (px: number) => (px >= 100_000 ? `${(px / 1_000_000).toFixed(1)} MP` : `${px.toLocaleString("en-US")} px`);
 
-export function Workspace(props: WorkspaceProps) {
+export const Workspace = memo(function Workspace(props: WorkspaceProps) {
   const { images, currentImageId, regions, selectedRegionId } = props;
   const image = images.find((i) => i.id === currentImageId) ?? null;
   const imageRegions = useMemo(() => regions.filter((r) => r.imageId === currentImageId), [regions, currentImageId]);
@@ -374,11 +374,16 @@ export function Workspace(props: WorkspaceProps) {
   function onRegionMoved(region: Region, node: Konva.Node) {
     if (!image) return;
     const p = screenToImage(view, { x: node.x(), y: node.y() });
-    const rect = clampRectPosition({ x: p.x, y: p.y, w: region.rect.w, h: region.rect.h }, image.width, image.height);
-    if (rect.x === region.rect.x && rect.y === region.rect.y) return;
-    const dx = rect.x - region.rect.x, dy = rect.y - region.rect.y;
-    const strokes = region.strokes?.map((s) => ({ r: s.r, points: s.points.map(([x, y]) => [x + dx, y + dy] as [number, number]) }));
-    props.onUpdateRegion(region.id, strokes ? { rect, strokes } : { rect });
+    const clamped = clampRectPosition({ x: p.x, y: p.y, w: region.rect.w, h: region.rect.h }, image.width, image.height);
+    if (clamped.x === region.rect.x && clamped.y === region.rect.y) return;
+    const dx = clamped.x - region.rect.x, dy = clamped.y - region.rect.y;
+    if (region.strokes) {
+      const strokes = region.strokes.map((s) => ({ r: s.r, points: s.points.map(([x, y]) => [x + dx, y + dy] as [number, number]) }));
+      const rect = strokeBounds(strokes, image.width, image.height) ?? clamped;
+      props.onUpdateRegion(region.id, { rect, strokes });
+    } else {
+      props.onUpdateRegion(region.id, { rect: clamped });
+    }
   }
 
   function onRegionTransformed(region: Region, node: Konva.Node) {
@@ -425,6 +430,7 @@ export function Workspace(props: WorkspaceProps) {
   const draftRect = draft && image ? rectFromImagePoints(draft.a, draft.b, image.width, image.height) : null;
   const draftScreen = draftRect ? imageRectToScreen(view, draftRect) : null;
   const cursorStyle = panning ? "grabbing" : shiftDown || tool === "select" ? "grab" : tool === "brush" ? "none" : "crosshair";
+  const maskCanvasRef = useRef<HTMLCanvasElement | null>(null);
   // Painted masks: strokes drawn opaque offscreen, then composited once at partial opacity (no darker overlaps).
   const masks = image ? imageRegions.filter((r) => r.strokes) : [];
   const drawMasks = (ctx: Konva.Context) => {
@@ -434,10 +440,20 @@ export function Workspace(props: WorkspaceProps) {
     // Offscreen at device resolution; drawn back in stage (CSS) pixels through Konva's own transform, which
     // includes the device pixel ratio (resetting it put the mask at 1/dpr of its position on scaled displays).
     const dpr = Konva.pixelRatio || 1;
-    const off = document.createElement("canvas");
-    off.width = Math.ceil(size.width * dpr);
-    off.height = Math.ceil(size.height * dpr);
+    const targetW = Math.max(1, Math.ceil(size.width * dpr));
+    const targetH = Math.max(1, Math.ceil(size.height * dpr));
+    let off = maskCanvasRef.current;
+    if (!off) {
+      off = document.createElement("canvas");
+      maskCanvasRef.current = off;
+    }
+    if (off.width !== targetW || off.height !== targetH) {
+      off.width = targetW;
+      off.height = targetH;
+    }
     const o = off.getContext("2d")!;
+    o.setTransform(1, 0, 0, 1, 0, 0);
+    o.clearRect(0, 0, off.width, off.height);
     o.scale(dpr, dpr);
     o.lineCap = o.lineJoin = "round";
     for (const { stroke, color } of list) {
@@ -674,4 +690,4 @@ export function Workspace(props: WorkspaceProps) {
       </div>
     </section>
   );
-}
+});

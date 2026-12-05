@@ -79,3 +79,16 @@ test("adjust brightens inside the region only, and smoothing keeps a hard edge",
   assert.ok(sd(smooth) < sd(img) / 2, `noise ${sd(img).toFixed(1)} -> ${sd(smooth).toFixed(1)}`);
   assert.ok(at(smooth, 61, 50)[1]! - at(smooth, 58, 50)[1]! > 90, `edge kept: ${at(smooth, 58, 50)} | ${at(smooth, 61, 50)}`);
 });
+
+test("histogram median denoise removes an isolated spike and runs cleanly through PixelPool", async () => {
+  const { pixelPool } = await import("@editor/imaging/pool.ts");
+  const img = make(40, 40, (x, y) => (x === 20 && y === 20 ? [255, 255, 255] : [80, 90, 100]));
+  const shape: Shape = { kind: "rect", x: 10, y: 10, w: 20, h: 20 };
+  const direct = adjust(img, [shape], { denoise: 0.8 }).out;
+  assert.deepEqual(at(direct, 20, 20), [80, 90, 100]);
+  assertOutsideUnchanged(img, direct, shape);
+
+  const pooled = await pixelPool().run("adjust", img, [shape], { denoise: 0.8 });
+  assert.deepEqual(at(pooled.out, 20, 20), [80, 90, 100]);
+  await pixelPool().close();
+});

@@ -43,3 +43,34 @@ test("upscaleTiled tiles large images: exact size, no seams (flat input stays fl
     assert.deepEqual(px(x, y), [68, 136, 204], `pixel ${x},${y} = ${px(x, y)}`);
   }
 });
+
+test("upscaleTiled preserves exact gradient on odd widths that do not divide evenly into tiles", async () => {
+  // 2051×32: ×4 = 8204 wide > 8192 → 2 columns with cw = 1026; second column has only 1025 source pixels (clipped).
+  const w = 2051, h = 32;
+  const raw = Buffer.alloc(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      raw[i] = x % 256;
+      raw[i + 1] = (x >> 4) % 256;
+      raw[i + 2] = y * 7;
+      raw[i + 3] = 255;
+    }
+  }
+  const png = await sharp(raw, { raw: { width: w, height: h, channels: 4 } }).png().toBuffer();
+  const u = fakeX4();
+  const out = await toRaster(await upscaleTiled(png, u.fn));
+  assert.equal(out.width, w * 4);
+  assert.equal(out.height, h * 4);
+  // Check row 0 left edge (which an unclipped copy from row 0's last tile used to overwrite!) and right edge.
+  for (const sx of [0, 1, 2, 1025, 1026, 2049, 2050]) {
+    for (const sy of [0, 15, 31]) {
+      const o = ((sy * 4) * out.width + sx * 4) * 4;
+      assert.deepEqual(
+        [out.data[o], out.data[o + 1], out.data[o + 2]],
+        [sx % 256, (sx >> 4) % 256, sy * 7],
+        `mismatch at source (${sx},${sy})`,
+      );
+    }
+  }
+});

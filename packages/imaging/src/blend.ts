@@ -103,22 +103,37 @@ export function blendPatch(source: Raster, edit: Raster, W: Float32Array, opts: 
   for (let i = 0; i < n * 4; i++) E[i] = edit.data[i]!;
   const stats: BlendStats = { gain: [1, 1, 1], offset: [0, 0, 0], membrane: 0, keptOriginal: 0, marginShift: 0 };
 
-  // Margin: crop pixels outside every shape + feather.
+  // Margin: opaque crop pixels outside every shape + feather (transparent pixels carry arbitrary RGB).
   const margin: number[] = [];
-  for (let i = 0; i < n; i++) if (W[i] === 0) margin.push(i);
+  for (let i = 0; i < n; i++) {
+    if (W[i] === 0 && S[i * 4 + 3] === 255 && edit.data[i * 4 + 3] === 255) margin.push(i);
+  }
   if (margin.length) {
     let d = 0;
     for (const i of margin) d += lum(E, i * 4) - lum(S, i * 4);
     stats.marginShift = d / margin.length;
   }
 
-  // 1. Per-channel gain/offset fitted on the margin (trimmed least squares: the model may legitimately change a
-  //    few margin pixels, e.g. a shadow of the new object).
+  // 1. Per-channel gain/offset fitted on the margin (trimmed least squares via O(N) 512-bin histogram).
   if (toneMatch && margin.length >= 400) {
+    const hist = new Uint32Array(512);
     for (let c = 0; c < 3; c++) {
       let [a, b] = fit(margin, (i) => E[i * 4 + c]!, (i) => S[i * 4 + c]!);
-      const res = margin.map((i) => Math.abs(a * E[i * 4 + c]! + b - S[i * 4 + c]!)).sort((x, y) => x - y);
-      const cut = res[Math.floor(res.length * 0.8)]!;
+      hist.fill(0);
+      for (const i of margin) {
+        const err = Math.abs(a * E[i * 4 + c]! + b - S[i * 4 + c]!);
+        hist[Math.min(511, Math.floor(err * 2))]!++;
+      }
+      const target = Math.floor(margin.length * 0.8);
+      let acc = 0, cutBin = 511;
+      for (let k = 0; k < 512; k++) {
+        acc += hist[k]!;
+        if (acc > target) {
+          cutBin = k;
+          break;
+        }
+      }
+      const cut = (cutBin + 1) / 2;
       const kept = margin.filter((i) => Math.abs(a * E[i * 4 + c]! + b - S[i * 4 + c]!) <= cut);
       [a, b] = fit(kept, (i) => E[i * 4 + c]!, (i) => S[i * 4 + c]!);
       a = Math.min(1.33, Math.max(0.75, a));
@@ -139,7 +154,7 @@ export function blendPatch(source: Raster, edit: Raster, W: Float32Array, opts: 
         for (let x = 0; x < w; x++) {
           const i = y * w + x, cell = Math.floor(y / g) * gw + Math.floor(x / g);
           if (W[i]! > 0) inside[cell] = 1;
-          else {
+          else if (S[i * 4 + 3] === 255 && edit.data[i * 4 + 3] === 255) {
             sum[cell] += S[i * 4 + c]! - E[i * 4 + c]!;
             cnt[cell]++;
           }
@@ -184,12 +199,22 @@ export function blendPatch(source: Raster, edit: Raster, W: Float32Array, opts: 
     stats.membrane = round3(stats.membrane);
   }
 
-  // 3. Keep the original where the corrected patch matches it (blurred max-channel difference, soft threshold).
+  // 3. Keep the original where the corrected patch matches it (blurred premultiplied-RGBA max-channel difference).
   const Wf = new Float32Array(W);
   if (keep) {
     const diff = new Float32Array(n);
-    for (let i = 0; i < n; i++)
-      if (W[i]! > 0) diff[i] = Math.max(Math.abs(E[i * 4]! - S[i * 4]!), Math.abs(E[i * 4 + 1]! - S[i * 4 + 1]!), Math.abs(E[i * 4 + 2]! - S[i * 4 + 2]!));
+    for (let i = 0; i < n; i++) {
+      if (W[i]! <= 0) continue;
+      const o = i * 4;
+      const aS = S[o + 3]! / 255;
+      const aE = Math.max(0, Math.min(255, E[o + 3]!)) / 255;
+      diff[i] = Math.max(
+        Math.abs(Math.max(0, Math.min(255, E[o]!)) * aE - S[o]! * aS),
+        Math.abs(Math.max(0, Math.min(255, E[o + 1]!)) * aE - S[o + 1]! * aS),
+        Math.abs(Math.max(0, Math.min(255, E[o + 2]!)) * aE - S[o + 2]! * aS),
+        Math.abs(E[o + 3]! - S[o + 3]!),
+      );
+    }
     const blurred = boxBlur(boxBlur(diff, w, h, 2), w, h, 2);
     // Changed areas grow by a few pixels so object edges never fall back to the original mid-stroke.
     const changed = dilate(blurred.map((d) => smoothstep(5, 14, d)), w, h, 3);
@@ -204,13 +229,25 @@ export function blendPatch(source: Raster, edit: Raster, W: Float32Array, opts: 
     stats.keptOriginal = inside ? round3(keptSum / inside) : 0;
   }
 
+  // Blend in premultiplied alpha space so transparent pixels next to opaque edits never form dark halos.
   const out: Raster = { width: w, height: h, data: Buffer.from(S) };
   for (let i = 0; i < n; i++) {
     const wt = Wf[i]!;
     if (wt <= 0) continue;
-    for (let c = 0; c < 4; c++) {
-      const v = S[i * 4 + c]! * (1 - wt) + E[i * 4 + c]! * wt;
-      out.data[i * 4 + c] = Math.max(0, Math.min(255, Math.round(v)));
+    const o = i * 4;
+    const aS = S[o + 3]! / 255;
+    const aE = Math.max(0, Math.min(255, E[o + 3]!)) / 255;
+    const aOut = aS * (1 - wt) + aE * wt;
+    out.data[o + 3] = Math.max(0, Math.min(255, Math.round(aOut * 255)));
+    if (aOut <= 1e-6) {
+      out.data[o] = out.data[o + 1] = out.data[o + 2] = 0;
+    } else {
+      for (let c = 0; c < 3; c++) {
+        const pS = S[o + c]! * aS;
+        const pE = Math.max(0, Math.min(255, E[o + c]!)) * aE;
+        const v = (pS * (1 - wt) + pE * wt) / aOut;
+        out.data[o + c] = Math.max(0, Math.min(255, Math.round(v)));
+      }
     }
   }
   stats.marginShift = round3(stats.marginShift);

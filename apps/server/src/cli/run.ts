@@ -218,7 +218,13 @@ if (config.model && !s.catalog.generate.includes(config.model)) {
 
 let server: ReturnType<typeof startHttp> | null = null;
 if (args.values.serve !== "off") {
-  server = startHttp(s, { port: Number(args.values.port ?? studioUi.port), host: studioUi.host, ...(studioUi.https ? { tls: selfSignedTls(s.store.dir, studioUi.host) } : {}) });
+  server = startHttp(s, {
+    port: Number(args.values.port ?? studioUi.port),
+    host: studioUi.host,
+    devPort: studioUi.devPort,
+    extraHosts: studioUi.extraHosts,
+    ...(studioUi.https ? { tls: selfSignedTls(s.store.dir, studioUi.host) } : {}),
+  });
   const scheme = studioUi.https ? "https" : "http";
   console.log(`studio-run: the studio UI follows this run at ${studioUi.host === "0.0.0.0" ? `${scheme}://<host>:${args.values.port ?? studioUi.port}` : `${scheme}://${studioUi.host}:${args.values.port ?? studioUi.port}`} — chat there to steer it, hide a candidate to kill it.`);
 }

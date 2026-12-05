@@ -28,7 +28,9 @@ export async function upscaleTiled(png: Buffer, upscale: UpscalerX4): Promise<Bu
         .toBuffer();
       // ESRGAN is RGB-only (sd-server); alpha goes through Lanczos separately (withSeparateAlpha).
       const up = await withSeparateAlpha(await toRaster(tile), (rgb) => upscale(rgb));
-      const sw = cw * 4, sh = ch * 4, sx = (cx - x0) * 4, sy = (cy - y0) * 4;
+      const sw = Math.min(cw, src.width - cx) * 4;
+      const sh = Math.min(ch, src.height - cy) * 4;
+      const sx = (cx - x0) * 4, sy = (cy - y0) * 4;
       for (let y = 0; y < sh; y++)
         up.data.copy(out.data, ((cy * 4 + y) * out.width + cx * 4) * 4, ((sy + y) * up.width + sx) * 4, ((sy + y) * up.width + sx + sw) * 4);
     }

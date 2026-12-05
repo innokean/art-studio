@@ -5,19 +5,27 @@ import type { ChatPostResult, ChatView, ModelParams, RegionInput, StateSnapshot,
 // The wire types are shared with the server (packages/schema).
 export type { BlendStats, ChatItem, ChatView, ImageOp, ModelParams, StateSnapshot, ThinkingLevel, UpscaleBack, Version, VoiceEvent, VoiceSettings, VoiceState } from "@editor/schema";
 
-async function get<T>(path: string): Promise<T> {
-  const r = await fetch(path, { cache: "no-store" });
+async function getIfChanged<T>(path: string, etag?: string): Promise<{ data: T | null; etag?: string }> {
+  const headers: Record<string, string> = {};
+  if (etag) headers["If-None-Match"] = etag;
+  const r = await fetch(path, { cache: "no-store", headers });
+  if (r.status === 304) return { data: null, etag: r.headers.get("etag") ?? etag };
   if (!r.ok) throw new Error(`${path}: HTTP ${r.status}`);
-  return (await r.json()) as T;
+  return { data: (await r.json()) as T, etag: r.headers.get("etag") ?? undefined };
 }
 
-export const fetchState = () => get<StateSnapshot>("/api/state");
-export const fetchChat = () => get<ChatView>("/api/chat");
+export const fetchState = (etag?: string) => getIfChanged<StateSnapshot>("/api/state", etag);
+export const fetchChat = (etag?: string) => getIfChanged<ChatView>("/api/chat", etag);
 export const assetUrl = (sha: string) => `/api/assets/${sha}.png`;
 export const thumbUrl = (sha: string, size = 256) => `/api/thumbs/${sha}.jpg?s=${size}`;
 
 export async function upload(file: File): Promise<Version> {
-  const r = await fetch("/api/upload", { method: "POST", body: file, headers: { "x-filename": encodeURIComponent(file.name || "pasted image") } });
+  const contentType = file.type && file.type.startsWith("image/") ? file.type : "application/octet-stream";
+  const r = await fetch("/api/upload", {
+    method: "POST",
+    body: file,
+    headers: { "Content-Type": contentType, "x-filename": encodeURIComponent(file.name || "pasted image") },
+  });
   if (!r.ok) throw new Error(`upload failed: HTTP ${r.status}`);
   return (await r.json()) as Version;
 }
@@ -40,11 +48,11 @@ export async function sendChat(body: { requestId: string; text: string; image: s
 }
 
 export async function stop() {
-  await fetch("/api/stop", { method: "POST" });
+  await fetch("/api/stop", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
 }
 
 export async function resetChat() {
-  await fetch("/api/reset", { method: "POST" });
+  await fetch("/api/reset", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
 }
 
 export async function saveSettings(body: { thinking?: ThinkingLevel; modelParams?: Record<string, ModelParams | null>; upscale?: UpscaleBack; voice?: Partial<VoiceSettings> }) {
@@ -61,5 +69,5 @@ export async function transcribe(wav: Blob): Promise<string> {
 
 /** Stop the assistant's speech (barge-in); its turn continues silently. */
 export async function interruptSpeech() {
-  await fetch("/api/voice/interrupt", { method: "POST" });
+  await fetch("/api/voice/interrupt", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
 }

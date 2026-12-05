@@ -51,3 +51,22 @@ test("stroke weights: 1 within the brush radius, 0 beyond radius + feather", () 
   assert.equal(at(140, 140), 0); // beyond
   assert.equal(at(110, 130), 0); // past the end cap
 });
+
+test("premultiplied blend avoids dark halos when opaque edit feathers into transparent source", () => {
+  const w = 40, h = 40;
+  // Transparent source with arbitrary black RGB (0, 0, 0, 0) everywhere.
+  const src: Raster = { width: w, height: h, data: Buffer.alloc(w * h * 4, 0) };
+  // Opaque bright white edit (255, 255, 255, 255) everywhere.
+  const edit: Raster = { width: w, height: h, data: Buffer.alloc(w * h * 4, 255) };
+  const box = { kind: "rect" as const, x: 10, y: 10, w: 20, h: 20 };
+  const W = weightMap({ x: 0, y: 0, w, h }, [box]);
+  const { out, stats } = blendPatch(src, edit, W, { keepUnchanged: false });
+  // Transparent margin pixels must not pollute marginShift
+  assert.equal(stats.marginShift, 0);
+  // In the feather (x=8, y=20 where 0 < W < 1): alpha is partial, and RGB must stay 255 (no dark halo!).
+  const o = (20 * w + 8) * 4;
+  assert.ok(out.data[o + 3]! > 0 && out.data[o + 3]! < 255, `expected partial alpha, got ${out.data[o + 3]}`);
+  assert.deepEqual([out.data[o], out.data[o + 1], out.data[o + 2]], [255, 255, 255]);
+  // Outside box + feather: stays transparent (0, 0, 0, 0) byte-identical.
+  assert.deepEqual([...out.data.subarray(0, 4)], [0, 0, 0, 0]);
+});

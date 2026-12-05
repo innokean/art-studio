@@ -165,9 +165,12 @@ export async function withSeparateAlpha(r: Raster, rgbOp: (rgbPng: Buffer) => Pr
   const n = r.width * r.height;
   const rgb = Buffer.alloc(n * 3);
   const alpha = Buffer.alloc(n);
-  for (let p = 0; p < n; p++) {
-    r.data.copy(rgb, p * 3, p * 4, p * 4 + 3);
-    const a = r.data[p * 4 + 3]!;
+  const src = r.data;
+  for (let p = 0, i = 0, j = 0; p < n; p++, i += 4, j += 3) {
+    rgb[j] = src[i]!;
+    rgb[j + 1] = src[i + 1]!;
+    rgb[j + 2] = src[i + 2]!;
+    const a = src[i + 3]!;
     alpha[p] = a <= 4 ? 0 : a >= 251 ? 255 : a;
   }
   const out = await toRaster(await rgbOp(await sharp(rgb, { raw: { width: r.width, height: r.height, channels: 3 } }).png().toBuffer()));
