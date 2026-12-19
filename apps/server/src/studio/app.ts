@@ -8,7 +8,7 @@ import { resolve } from "node:path";
 import { rasterToPng, toRaster } from "@editor/imaging/pixels.ts";
 import { pixelPool } from "@editor/imaging/pool.ts";
 import type { StateSnapshot, VoiceSettings } from "@editor/schema";
-import { BackendClient, catalogOf, chatModelIdFor, loadEnhancePrompts, type Catalog, type RegistryView } from "../backend.ts";
+import { BackendClient, catalogOf, chatModelIdFor, formatDeviceStatus, loadEnhancePrompts, type Catalog, type RegistryView } from "../backend.ts";
 import { loadStudioConfig, type StudioDefaults } from "../config.ts";
 import { createBackendModels, type BackendModel } from "../engines/llm-provider.ts";
 import { StudioAgent } from "./agent.ts";
@@ -92,6 +92,8 @@ export class Studio {
   private polled = false;
   swaps = 0;
   private readonly poll: NodeJS.Timeout;
+  private voicePin: { id: string; model: string; hold: AbortController } | null = null;
+  private voicePinQueue: Promise<void> = Promise.resolve();
 
   constructor(
     backend: BackendClient,
@@ -130,9 +132,7 @@ export class Studio {
             this.seen.add(k);
             if (!first) this.swaps++;
           }
-          const run = d.running?.[0];
-          const what = d.transitioning ? "switching" : d.current ?? d.state;
-          return `${d.device} ${what}${run ? ` · ${run.label ?? "busy"} ${Math.round(run.ms / 1000)} s` : ""}`;
+          return formatDeviceStatus(d);
         })
         .join(" | ");
     } catch {
@@ -253,9 +253,49 @@ export class Studio {
     if (v) {
       this.store.state.voice = { ...this.voiceSettings(), ...v };
       if (v.speak === false) this.voice.interrupt();
+      if (v.speak !== undefined) void this.syncVoicePin(v.speak);
     }
     this.store.save();
     return { thinking: this.store.state.thinking, modelParams: this.store.state.modelParams, voice: this.voiceSettings() };
+  }
+
+  /**
+   * Synchronize a dynamic model-service residency pin for Studio's voice model with `voice.speak`.
+   * Holds an SSE `/api/pins/:id/hold` stream while pinned so a Studio crash releases immediately,
+   * and unpins with `unload=immediate` when voice output is turned off.
+   */
+  syncVoicePin(wantSpeak = this.voiceSettings().speak): Promise<void> {
+    const model = this.voice.models.tts ?? this.voice.models.stt;
+    if (!model) return Promise.resolve();
+    this.voicePinQueue = this.voicePinQueue.then(async () => {
+      if (wantSpeak) {
+        if (this.voicePin?.model === model) return;
+        await this.releaseVoicePin();
+        try {
+          const pin = await this.backend.createPin(model, { onRelease: "immediate" });
+          const hold = new AbortController();
+          this.voicePin = { id: pin.id, model, hold };
+          void this.backend.holdPin(pin.id, hold.signal).then(() => {
+            if (this.voicePin?.id === pin.id && !hold.signal.aborted) {
+              this.voicePin = null;
+            }
+          });
+        } catch (e) {
+          process.stderr.write(`studio: could not pin voice model "${model}": ${(e as Error).message}\n`);
+        }
+      } else {
+        await this.releaseVoicePin();
+      }
+    });
+    return this.voicePinQueue;
+  }
+
+  private async releaseVoicePin(): Promise<void> {
+    const cur = this.voicePin;
+    if (!cur) return;
+    this.voicePin = null;
+    cur.hold.abort();
+    await this.backend.releasePin(cur.id, "immediate").catch(() => {});
   }
 
   /** Import an image file (any sharp-readable format): raster conventions, asset, version. */
@@ -267,7 +307,7 @@ export class Studio {
     return v;
   }
 
-  /** Close agent, cancel active model-service tasks, close pixel pool, release exclusivity, and remove the local dataDir lock. */
+  /** Close agent, cancel active model-service tasks, close pixel pool, release voice pin and exclusivity, and remove the local dataDir lock. */
   async close(): Promise<void> {
     clearInterval(this.poll);
     this.voice.close();
@@ -278,6 +318,7 @@ export class Studio {
       await this.agent.close();
     } finally {
       await pixelPool().close().catch(() => {});
+      await this.syncVoicePin(false).catch(() => {});
       const rel = await this.backend.release().catch(() => null);
       if (rel && !rel.released && rel.reason) {
         console.warn(`studio: model-service client lock not released (${rel.reason})`);
@@ -328,24 +369,63 @@ function takeLock(dataDir: string): string {
   throw new Error(`could not acquire lock on ${dataDir}`);
 }
 
-/** Resolve a model-service LLM by profile id or bound OpenAI chat model id. */
+const HTTP_DEFAULT_CONTEXT = 131072;
+
+/** Resolve a model-service LLM by profile, http openai-chat engine, router model, or bound OpenAI chat id. */
 export function llmOf(reg: RegistryView, name: string, role: string): BackendModel {
   const chat = reg.endpoints?.openai?.chat ?? {};
   const mappedEntryId = chat[name];
-  const p = reg.profiles.find((x) => x.id === name || (mappedEntryId !== undefined && x.id === mappedEntryId));
-  if (!p) {
-    const known = reg.profiles.map((x) => {
+  const matches = (id: string) => id === name || (mappedEntryId !== undefined && id === mappedEntryId);
+
+  const p = reg.profiles.find((x) => matches(x.id));
+  if (p) {
+    if (p.unavailable) throw new Error(`${role} ${p.id} is unavailable on model-service: ${p.unavailable}`);
+    const publicId = chatModelIdFor(reg, name) ?? chatModelIdFor(reg, p.id);
+    if (!publicId) {
+      throw new Error(`${role} profile "${p.id}" is not bound under endpoints.openai.chat in model-service`);
+    }
+    return { id: publicId, name: p.name, contextWindow: p.context };
+  }
+
+  const h = (reg.http ?? []).find((x) => x.protocols.includes("openai-chat") && matches(x.id));
+  if (h) {
+    if (h.unavailable) throw new Error(`${role} ${h.id} is unavailable on model-service: ${h.unavailable}`);
+    const publicId = chatModelIdFor(reg, name) ?? chatModelIdFor(reg, h.id);
+    if (!publicId) {
+      throw new Error(`${role} http engine "${h.id}" is not bound under endpoints.openai.chat in model-service`);
+    }
+    return { id: publicId, name: h.id, contextWindow: HTTP_DEFAULT_CONTEXT };
+  }
+
+  const rm = (reg.routerModels ?? []).find((x) => x.chat && matches(x.id));
+  if (rm) {
+    if (rm.unavailable) throw new Error(`${role} ${rm.id} is unavailable on model-service: ${rm.unavailable}`);
+    const publicId = chatModelIdFor(reg, name) ?? chatModelIdFor(reg, rm.id);
+    if (!publicId) {
+      throw new Error(`${role} router model "${rm.id}" is not bound under endpoints.openai.chat in model-service`);
+    }
+    return { id: publicId, name: rm.id, contextWindow: rm.context };
+  }
+
+  const known = [
+    ...reg.profiles.map((x) => {
       const pub = chatModelIdFor(reg, x.id);
       return pub ? `${x.id} (${pub})` : x.id;
-    });
-    throw new Error(`${role} "${name}" is not a model-service LLM profile; known: ${known.join(", ") || "none"}`);
-  }
-  if (p.unavailable) throw new Error(`${role} ${p.id} is unavailable on model-service: ${p.unavailable}`);
-  const publicId = chatModelIdFor(reg, name) ?? chatModelIdFor(reg, p.id);
-  if (!publicId) {
-    throw new Error(`${role} profile "${p.id}" is not bound under endpoints.openai.chat in model-service`);
-  }
-  return { id: publicId, name: p.name, contextWindow: p.context };
+    }),
+    ...(reg.http ?? [])
+      .filter((x) => x.protocols.includes("openai-chat"))
+      .map((x) => {
+        const pub = chatModelIdFor(reg, x.id);
+        return pub ? `${x.id} (${pub})` : x.id;
+      }),
+    ...(reg.routerModels ?? [])
+      .filter((x) => x.chat)
+      .map((x) => {
+        const pub = chatModelIdFor(reg, x.id);
+        return pub ? `${x.id} (${pub})` : x.id;
+      }),
+  ];
+  throw new Error(`${role} "${name}" is not a model-service LLM profile; known: ${known.join(", ") || "none"}`);
 }
 
 export async function openStudio(opts: OpenStudioOptions = {}): Promise<Studio> {
@@ -378,6 +458,7 @@ export async function openStudio(opts: OpenStudioOptions = {}): Promise<Studio> 
     const voice = new Voice(backend, voiceModels(reg), () => ({ ...DEFAULT_VOICE, ...store.state.voice }));
     const studio = new Studio(backend, catalog, cfg.defaults, store, agent, renderer, lockFile, voice);
     await studio.listen();
+    if (studio.voiceSettings().speak) void studio.syncVoicePin(true);
     return studio;
   } catch (e) {
     rmSync(lockFile, { force: true });

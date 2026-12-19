@@ -37,9 +37,12 @@ test("catalogOf & llmOf map model-service v2 profiles, enhancers, and prewarm ov
         unavailable: null,
       },
     ],
+    http: [
+      { id: "maya-glm53", devices: ["gpu0", "gpu1"], protocols: ["upstream", "openai-chat"], unavailable: null },
+    ],
     endpoints: {
       openai: {
-        chat: { "qwen3.8-27b": "qwen3.8", "qwen-vl-pe": "pe-vl" },
+        chat: { "qwen3.8-27b": "qwen3.8", "qwen-vl-pe": "pe-vl", "glm-5.3-flash-maya": "maya-glm53" },
         stt: {},
         tts: {},
       },
@@ -51,6 +54,8 @@ test("catalogOf & llmOf map model-service v2 profiles, enhancers, and prewarm ov
 
   assert.equal(llmOf(reg, "qwen3.8", "orchestrator").id, "qwen3.8-27b");
   assert.equal(llmOf(reg, "qwen3.8-27b", "orchestrator").id, "qwen3.8-27b");
+  assert.equal(llmOf(reg, "maya-glm53", "orchestrator").id, "glm-5.3-flash-maya");
+  assert.equal(llmOf(reg, "glm-5.3-flash-maya", "orchestrator").id, "glm-5.3-flash-maya");
 
   const cat = catalogOf(reg);
   assert.equal(cat.family["qwen-image-21"], "qwen");

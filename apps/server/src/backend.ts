@@ -39,17 +39,31 @@ export interface RegistryRuntime {
   id: string;
   adapter: string;
   devices: string[];
+  swapIdleUnloadMs?: number;
+  unavailable: string | null;
+}
+
+export interface RegistryRouterModel {
+  id: string;
+  runtime: string;
+  devices: string[];
+  residency: "pinned" | "swap";
+  memMiB?: number;
+  chat: boolean;
+  embeddings?: boolean;
+  context: number;
   unavailable: string | null;
 }
 
 export interface RegistryView {
   schemaVersion: 2;
-  devices: { id: string; kind: "gpu" | "cpu"; home: string | null }[];
+  devices: { id: string; kind: "gpu" | "cpu"; sharing?: "exclusive" | "budget"; capacityMiB?: number; home: string | null }[];
   runtimes: RegistryRuntime[];
   profiles: RegistryProfile[];
+  routerModels?: RegistryRouterModel[];
   recipes: RegistryRecipe[];
   cli?: { id: string; devices: string[]; inputs: Record<string, unknown>; outputs: Record<string, unknown>; unavailable: string | null }[];
-  http?: { id: string; devices: string[]; protocols: string[]; unavailable: string | null }[];
+  http?: { id: string; devices: string[]; protocols: string[]; description?: string; tags?: string[]; unavailable: string | null }[];
   audio?: {
     stt: { id: string; maxSeconds: number; unavailable: string | null }[];
     tts: { id: string; voices: string[]; defaultVoice: string | null; maxChars: number; sampleRate: number; streaming: boolean; unavailable: string | null }[];
@@ -75,11 +89,41 @@ export interface RegistryView {
   exclusivity?: { mode: string; idleReleaseMs: number };
 }
 
+export type PinReleaseMode = "idle" | "immediate";
+
+export interface PinView {
+  id: string;
+  client: string;
+  entryId: string;
+  key: string;
+  modelId?: string;
+  devices: string[];
+  memMiB: number;
+  onRelease: PinReleaseMode;
+  ttlMs: number;
+  createdAt: number;
+  expiresAt: number;
+  expiresInMs: number | null;
+  holding: boolean;
+}
+
+export interface ResidentStatusView {
+  key: string;
+  sharing: "exclusive" | "budget";
+  memMiB: number;
+  pinned?: boolean;
+  subModels?: { id: string; memMiB: number; pinned: boolean }[];
+}
+
 export interface DeviceStatusView {
   device: string;
   kind: "gpu" | "cpu";
+  sharing?: "exclusive" | "budget";
+  capacityMiB?: number;
+  usedBudgetMiB?: number;
   state: string;
   current: string | null;
+  residents?: ResidentStatusView[];
   transitioning: boolean;
   running: { label?: string; ms: number }[];
   transitions: { at: string }[];
@@ -88,9 +132,34 @@ export interface DeviceStatusView {
 export interface StatusView {
   pid: number;
   devices: DeviceStatusView[];
+  pins?: PinView[];
   activeTasks: number;
   exclusivity?: { mode: string; activeClient: string | null; activeLeases: number; idleMs: number; expiresInMs: number | null };
   unavailable?: Record<string, string>;
+}
+
+/** Format one device entry from /api/status for Studio's GPU status bar. */
+export function formatDeviceStatus(d: DeviceStatusView): string {
+  const run = d.running?.[0];
+  let what: string;
+  if (d.transitioning) {
+    what = "switching";
+  } else if (d.sharing === "budget" && d.residents && d.residents.length > 0) {
+    const names = d.residents.map((r) => {
+      if (r.subModels?.length) {
+        return `${r.key}(${r.subModels.map((m) => m.id).join(",")})`;
+      }
+      return r.key;
+    });
+    const budget =
+      d.capacityMiB && d.usedBudgetMiB !== undefined
+        ? ` ${(d.usedBudgetMiB / 1024).toFixed(1)}/${(d.capacityMiB / 1024).toFixed(1)}G`
+        : "";
+    what = `${names.join("+")}${budget}`;
+  } else {
+    what = d.current ?? d.state;
+  }
+  return `${d.device} ${what}${run ? ` · ${run.label ?? "busy"} ${Math.round(run.ms / 1000)} s` : ""}`;
 }
 
 /** Resolved prompt enhancer endpoint (an OpenAI chat model bound in model-service). */
@@ -136,6 +205,8 @@ function resolveEnhancers(reg: RegistryView): Record<string, EnhancerBinding> {
   const chat = reg.endpoints?.openai?.chat ?? {};
   const roles = reg.endpoints?.roles ?? {};
   const profileMap = new Map(reg.profiles.map((p) => [p.id, p]));
+  const routerModelMap = new Map((reg.routerModels ?? []).map((m) => [m.id, m]));
+  const httpMap = new Map((reg.http ?? []).map((h) => [h.id, h]));
   const runtimeMap = new Map(reg.runtimes.map((r) => [r.id, r]));
 
   const bind = (key: string, entryOrModel: string) => {
@@ -143,8 +214,10 @@ function resolveEnhancers(reg: RegistryView): Record<string, EnhancerBinding> {
     if (!modelId) return;
     const entryId = chat[modelId]!;
     const p = profileMap.get(entryId);
-    if (p?.unavailable) return;
-    const devices = p?.devices ?? runtimeMap.get(entryId)?.devices ?? [];
+    const rm = routerModelMap.get(entryId);
+    const h = httpMap.get(entryId);
+    if (p?.unavailable || rm?.unavailable || h?.unavailable) return;
+    const devices = p?.devices ?? rm?.devices ?? h?.devices ?? runtimeMap.get(entryId)?.devices ?? [];
     out[key] = { modelId, devices };
   };
 
@@ -191,6 +264,7 @@ export function isRetryable503(e: unknown): e is BackendError {
   return (
     e instanceof BackendError &&
     e.status === 503 &&
+    e.type !== "insufficient_vram" &&
     (e.type === "resource_busy" || e.type === "degraded" || e.type === "switching" || e.retryAfterMs !== undefined)
   );
 }
@@ -443,6 +517,58 @@ export class BackendClient {
 
   release() {
     return this.call<{ released: boolean; previous?: string | null; reason?: string }>("POST", "/api/client/release", {}, 5000);
+  }
+
+  listPins(signal?: AbortSignal) {
+    return this.call<{ pins: PinView[] }>("GET", "/api/pins", undefined, 5000, undefined, signal);
+  }
+
+  createPin(model: string, opts: { ttlMs?: number; onRelease?: PinReleaseMode; signal?: AbortSignal } = {}) {
+    return this.call<PinView>(
+      "POST",
+      "/api/pins",
+      {
+        model,
+        ...(opts.ttlMs !== undefined ? { ttlMs: opts.ttlMs } : {}),
+        ...(opts.onRelease !== undefined ? { onRelease: opts.onRelease } : {}),
+      },
+      120_000,
+      undefined,
+      opts.signal,
+    );
+  }
+
+  renewPin(id: string, ttlMs?: number, signal?: AbortSignal) {
+    return this.call<PinView>("POST", `/api/pins/${encodeURIComponent(id)}/renew`, ttlMs === undefined ? {} : { ttlMs }, 10_000, undefined, signal);
+  }
+
+  releasePin(id: string, mode?: PinReleaseMode, signal?: AbortSignal) {
+    const q = mode ? `?unload=${encodeURIComponent(mode)}` : "";
+    return this.call<{ released: boolean; id: string }>("DELETE", `/api/pins/${encodeURIComponent(id)}${q}`, undefined, 10_000, undefined, signal);
+  }
+
+  /**
+   * Hold an SSE keepalive stream for `id` until `signal` aborts or the server ends the stream.
+   * If Studio exits or crashes unexpectedly, the dropped socket tells model-service to release the pin immediately.
+   */
+  async holdPin(id: string, signal: AbortSignal): Promise<void> {
+    try {
+      const r = await fetch(`${this.url}/api/pins/${encodeURIComponent(id)}/hold`, {
+        headers: this.auth,
+        signal,
+      });
+      if (!r.ok || !r.body) return;
+      const reader = r.body.getReader();
+      try {
+        while (!(await reader.read()).done) {
+          // Keepalive frames keep the socket open; loop ends when server releases or signal aborts.
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    } catch {
+      // AbortError on intentional close or transient disconnect is expected.
+    }
   }
 
   /** Transcribe WAV or MP3 bytes; the audio is sent in the request and kept nowhere. */
