@@ -5,16 +5,16 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { compile } from "@earendil-works/pi-schema";
-import { createBackendModels } from "../engines/llm-provider.ts";
+import { AZURE_PROVIDER, azureBackendModel, createBackendModels } from "../engines/llm-provider.ts";
 import { StudioAgent, groundBox, modelFor, type AgentSetup } from "./agent.ts";
 import type { Renderer } from "./renderer.ts";
 import { StudioStore } from "./store.ts";
 
 /** The agent against a backend address nothing listens on (port 9). */
-function setup(): AgentSetup {
+function setup(llm?: AgentSetup["llm"]): AgentSetup {
   const m = { id: "qwen3.8-27b", name: "Qwen3.8", contextWindow: 131072 - 16384 };
   return {
-    llm: createBackendModels("http://127.0.0.1:9", "test", m, m),
+    llm: llm ?? createBackendModels("http://127.0.0.1:9", "test", m, m),
     catalog: {
       generate: ["qwen-image-21"],
       edit: ["qwen-image-21"],
@@ -42,6 +42,25 @@ test("the generate tool accepts native dimensions above 2048 while retaining dim
     assert.equal(parameters.check({ prompt: "a panorama", width: 8192, height: 2048 }), true);
     assert.equal(parameters.check({ prompt: "a kitten", width: 4097, height: 4096 }), false);
     assert.equal(parameters.check({ prompt: "a kitten", width: 496, height: 4096 }), false);
+  } finally {
+    await agent.harness?.close(BACKGROUND_CONTEXT);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a remote orchestrator configures the root conversation and judge on Azure", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "studio-agent-azure-"));
+  const azure = { resourceName: "foundry", apiKey: "secret", contextWindow: 128000 };
+  const remote = azureBackendModel("azure/planner", azure);
+  const llm = createBackendModels("http://127.0.0.1:9", "test", remote, remote, undefined, "client", azure);
+  const agent = new StudioAgent(new StudioStore(dir), {} as Renderer);
+  try {
+    await agent.open(setup(llm));
+    const root = await agent.root.agent(BACKGROUND_CONTEXT);
+    assert.equal(root.model?.provider, AZURE_PROVIDER);
+    assert.equal(root.model?.modelId, "planner-orchestrator");
+    assert.equal(agent.judge.provider, AZURE_PROVIDER);
+    assert.equal(agent.judge.id, "planner-judge");
   } finally {
     await agent.harness?.close(BACKGROUND_CONTEXT);
     rmSync(dir, { recursive: true, force: true });

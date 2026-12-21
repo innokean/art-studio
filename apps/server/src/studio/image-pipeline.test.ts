@@ -53,6 +53,7 @@ test("catalogOf & llmOf map model-service v2 profiles, enhancers, and prewarm ov
   };
 
   assert.equal(llmOf(reg, "qwen3.8", "orchestrator").id, "qwen3.8-27b");
+  assert.equal(llmOf(reg, "qwen3.8", "orchestrator", { baseUrl: "https://foundry-name.services.ai.azure.com" }).id, "qwen3.8-27b");
   assert.equal(llmOf(reg, "qwen3.8-27b", "orchestrator").id, "qwen3.8-27b");
   assert.equal(llmOf(reg, "maya-glm53", "orchestrator").id, "glm-5.3-flash-maya");
   assert.equal(llmOf(reg, "glm-5.3-flash-maya", "orchestrator").id, "glm-5.3-flash-maya");

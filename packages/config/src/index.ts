@@ -106,8 +106,27 @@ export function promptRef(ref: ModelRef): ModelRef {
   return typeof ref === "string" && !ref.startsWith("hf://") && !isAbsolute(ref) ? resolve(repoRoot, safeRelative(ref)) : ref;
 }
 
+/** Azure AI Foundry settings shared by remote orchestrator/judge deployments.
+ * `apiKey` is resolved in memory from `AZURE_OPENAI_API_KEY` in `.env`.
+ */
+export interface AzureFoundryConfig {
+  resourceName?: string;
+  /** Resource or project endpoint, with or without the `/openai/v1` suffix. */
+  baseUrl?: string;
+  apiKey?: string;
+  /** Legacy Azure OpenAI API version; new /openai/v1 Foundry routes omit the query parameter. */
+  apiVersion?: string;
+  /** Context window of the deployment; used to bound requests and reasoning output. */
+  contextWindow?: number;
+  /** Chat Completions is the most broadly supported Foundry API; Responses is the v1 default. */
+  api?: "chat" | "responses";
+  /** Enable reasoning parameters only for deployments that support them. */
+  reasoning?: boolean;
+}
+
 export interface StudioFile {
   prompts?: Record<string, ModelRef>;
   lama?: ModelRef;
+  azure?: Omit<AzureFoundryConfig, "apiKey">;
   [key: string]: unknown;
 }

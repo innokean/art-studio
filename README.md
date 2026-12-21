@@ -47,6 +47,27 @@ systemctl --user stop studio
 systemctl --user status studio
 ```
 
+## Azure Foundry for the orchestrator and judge
+
+Image generation, editing, prompt enhancement, and voice still use `model-service`. The language-model roles can independently use a local profile or an Azure AI Foundry deployment. Put the Azure settings in the checkout's `.env` (or your process environment), not in tracked configuration:
+
+```dotenv
+AZURE_OPENAI_API_KEY=your-foundry-api-key
+AZURE_OPENAI_BASE_URL=https://foundry-name.services.ai.azure.com
+STUDIO_ORCHESTRATOR=qwen3.8
+STUDIO_JUDGE="azure/gpt-6-sol"
+```
+
+`AZURE_OPENAI_API_KEY` is the only supported API-key source. `AZURE_OPENAI_BASE_URL` accepts either a Foundry resource endpoint or a project endpoint; `AZURE_OPENAI_ENDPOINT` is also recognized. Instead of a base URL, set `AZURE_OPENAI_RESOURCE_NAME` (the `AZURE_RESOURCE_NAME` and `AZURE_COGNITIVE_SERVICES_RESOURCE_NAME` aliases are recognized too). The `STUDIO_AZURE_*` endpoint overrides remain available for private configuration.
+
+Use `azure/<deployment>` to select a Foundry deployment for either role. For example, `STUDIO_JUDGE="azure/gpt-6-sol"` selects that judge deployment, while `STUDIO_ORCHESTRATOR="azure/planner"` selects a different orchestrator deployment. Names without the `azure/` prefix continue to use the existing local `model-service` profile/model-id resolution. `judge: "none"` inherits the orchestrator.
+
+Azure settings are shared by the selected deployments and are validated only when an `azure/` role is selected (empty or whitespace-only env vars are ignored rather than shadowing fallbacks). At startup, Studio runs a zero-cost access check against `GET /openai/deployments` (falling back to `GET <baseUrl>/models` on project endpoints or 400/404) to verify `AZURE_OPENAI_API_KEY` and confirm that the selected deployments exist.
+
+`api` defaults to `responses` (v1); use `api: "chat"` for Chat Completions (which sends `max_completion_tokens`). New `services.ai.azure.com` resource and project endpoints use `/openai/v1` routes without an `api-version` query. Legacy Azure OpenAI endpoints retain the deployment route and API-version defaults (`2024-10-21` for chat and `v1` for Responses); `apiVersion` applies to those legacy routes. `contextWindow` defaults to `128000`; reasoning parameters are off by default and can be enabled with `reasoning: true` (`STUDIO_AZURE_REASONING=1|0|true|false`) only for a reasoning-capable deployment. When a caller requests reasoning `"off"` (such as `mark_region`), Responses requests omit the `reasoning` field because deployments like `gpt-6.1-sol` and `gpt-6-astra` reject `effort: "none"`. The orchestrator needs image input and tool support; the judge needs image input.
+
+The same selections work with the CLI, for example `npm run studio-run -- "make a product shot" --judge azure/gpt-6-sol`.
+
 ## Commands
 
 ```bash

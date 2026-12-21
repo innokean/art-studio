@@ -9,8 +9,8 @@ import { rasterToPng, toRaster } from "@editor/imaging/pixels.ts";
 import { pixelPool } from "@editor/imaging/pool.ts";
 import type { StateSnapshot, VoiceSettings } from "@editor/schema";
 import { BackendClient, catalogOf, chatModelIdFor, formatDeviceStatus, loadEnhancePrompts, type Catalog, type RegistryView } from "../backend.ts";
-import { loadStudioConfig, type StudioDefaults } from "../config.ts";
-import { createBackendModels, type BackendModel } from "../engines/llm-provider.ts";
+import { loadStudioConfig, type StudioConfig, type StudioDefaults } from "../config.ts";
+import { AZURE_PROVIDER, azureBackendModel, createBackendModels, validateAzureAccess, type BackendModel } from "../engines/llm-provider.ts";
 import { StudioAgent } from "./agent.ts";
 import { RenderBudget } from "./budget.ts";
 import { Renderer } from "./renderer.ts";
@@ -64,7 +64,7 @@ export class InvalidInput extends Error {}
 export interface OpenStudioOptions {
   /** Session data dir; defaults to config/studio.json. */
   dataDir?: string;
-  /** Backend profile ids (or OpenAI chat model ids) for the orchestrator and judge ("none" = orchestrator). */
+  /** Backend profile ids, OpenAI chat model ids, or azure/<deployment> for the orchestrator and judge ("none" = orchestrator). */
   orchestrator?: string;
   judge?: string;
   /** Interaction policy: "interactive" (studio UI) or "autonomous" (CLI runs). */
@@ -371,8 +371,9 @@ function takeLock(dataDir: string): string {
 
 const HTTP_DEFAULT_CONTEXT = 131072;
 
-/** Resolve a model-service LLM by profile, http openai-chat engine, router model, or bound OpenAI chat id. */
-export function llmOf(reg: RegistryView, name: string, role: string): BackendModel {
+/** Resolve a local model-service LLM or an `azure/<deployment>` role selection. */
+export function llmOf(reg: RegistryView, name: string, role: string, azure?: StudioConfig["azure"]): BackendModel {
+  if (name.startsWith("azure/")) return azureBackendModel(name, azure);
   const chat = reg.endpoints?.openai?.chat ?? {};
   const mappedEntryId = chat[name];
   const matches = (id: string) => id === name || (mappedEntryId !== undefined && id === mappedEntryId);
@@ -439,15 +440,21 @@ export async function openStudio(opts: OpenStudioOptions = {}): Promise<Studio> 
     const catalog = catalogOf(reg);
     const store = new StudioStore(dataDir);
     const sessionId = backend.clientId;
-    const orchestrator = llmOf(reg, opts.orchestrator ?? cfg.orchestrator, "orchestrator");
+    const orchestrator = llmOf(reg, opts.orchestrator ?? cfg.orchestrator, "orchestrator", cfg.azure);
     const judgeName = opts.judge ?? cfg.judge;
-    const judge = judgeName && judgeName !== "none" ? llmOf(reg, judgeName, "judge") : orchestrator;
+    const judge = judgeName && judgeName !== "none" ? llmOf(reg, judgeName, "judge", cfg.azure) : orchestrator;
+    const azureDeployments = [orchestrator, judge]
+      .filter((m) => m.provider === AZURE_PROVIDER)
+      .map((m) => m.deployment ?? m.id);
+    if (azureDeployments.length && cfg.azure) {
+      await validateAzureAccess(cfg.azure, azureDeployments);
+    }
     const renderer = new Renderer(store, backend, catalog, loadEnhancePrompts(cfg.prompts), sessionId);
     await renderer.reconcileInterrupted();
     const agent = new StudioAgent(store, renderer);
     await agent.open(
       {
-        llm: createBackendModels(cfg.backend, sessionId, orchestrator, judge, cfg.backendToken, clientId),
+        llm: createBackendModels(cfg.backend, sessionId, orchestrator, judge, cfg.backendToken, clientId, cfg.azure),
         catalog,
         lama: cfg.lama,
         defaults: cfg.defaults,

@@ -3,7 +3,7 @@
  *
  *   npm run studio-run -- "a red cube product shot on white" [options]
  *
- * Options: --image <path>  --ref <path> (repeatable)  --orchestrator <profile>  --judge <profile|none>
+ * Options: --image <path>  --ref <path> (repeatable)  --orchestrator <profile|azure/deployment>  --judge <profile|azure/deployment|none>
  *          --model <diffusion model>  --target 6  --variations 2  --max-iterations 48  --max-minutes 600
  *          --max-renders 1000  --serve on|off (default on: the studio UI follows the run)  --port <p>
  *          --runs <dir> (default data/runs)  --resume <dir|latest>
@@ -32,9 +32,9 @@ usage: npm run studio-run -- "<instruction>" [options]
 
   --image <path>          edit an existing picture (imported like a UI upload)
   --ref <path>            style reference (repeatable)
-  --orchestrator <name>   backend profile or model id (default ${studioUi.orchestrator}; STUDIO_ORCHESTRATOR)
-  --judge <name|none>     backend profile or model id, or none = reviews on the
-                          orchestrator's slot 1 (default ${studioUi.judge ?? "none"}; STUDIO_JUDGE)
+  --orchestrator <name>   backend profile/model id or azure/<deployment> (default ${studioUi.orchestrator}; STUDIO_ORCHESTRATOR)
+  --judge <name|none>     backend profile/model id, azure/<deployment>, or none = reviews on the
+                          orchestrator in a separate review conversation (default ${studioUi.judge ?? "none"}; STUDIO_JUDGE)
   --model <name>          diffusion model for the run (default: the session's active model)
   --target <n>            portfolio size: approved images wanted (default 6)
   --variations <n>        images per direction in the round-1 diversity sweep (default 2:

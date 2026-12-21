@@ -19,11 +19,11 @@ import {
   type ToolExecutionResult,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import type { Model, ProviderStreams } from "@earendil-works/pi-ai";
+import type { Api, Model, Models } from "@earendil-works/pi-ai";
 import sharp from "sharp";
 import type { Catalog } from "../backend.ts";
 import type { StudioDefaults } from "../config.ts";
-import { LOCAL_PROVIDER, type BackendLlm } from "../engines/llm-provider.ts";
+import type { BackendLlm } from "../engines/llm-provider.ts";
 import { heal as healImage, Lama } from "../images/inpaint.ts";
 import { rasterToPng, toRaster, type Raster, type Rect } from "@editor/imaging/pixels.ts";
 import { pixelPool } from "@editor/imaging/pool.ts";
@@ -53,9 +53,9 @@ export interface AgentSetup {
 export interface UsageRoles {
   /** The orchestrator's conversation (slot 0). */
   orchestrator: { input: number; output: number };
-  /** The judge's review conversation (its own server, or slot 1 via the -judge model id). */
+  /** The judge's review conversation (its own provider, or slot 1 via the -judge model id). */
   judge: { input: number; output: number };
-  /** One-off side requests (mark_region grounding on slot 1). */
+  /** One-off side requests (mark_region grounding without the orchestrator's tool list). */
   side: { input: number; output: number };
 }
 
@@ -64,11 +64,11 @@ export class StudioAgent {
   private readonly renderer: Renderer;
   harness!: Harness;
   root!: Conversation;
-  /** The judge model and its pinned stream function, for driver-executed review batches
-   * (portfolio runs, studio/portfolio-host.ts). One-shot streamSimple calls with the same
-   * leased fetch, slot pinning and thinking budget the review conversation path uses. */
-  judge!: Model<"openai-completions">;
-  judgeApi!: ProviderStreams;
+  /** The judge model and auth-aware models collection, for driver-executed review batches
+   * (portfolio runs, studio/portfolio-host.ts). One-shot streamSimple calls use the selected
+   * provider's credentials and the same thinking budget as the review conversation path. */
+  judge!: Model<Api>;
+  judgeApi!: Models;
   private storage!: Storage;
   /**
    * Transcript entries older than the view's window, oldest first. These are immutable, so they are scanned once
@@ -542,7 +542,7 @@ export class StudioAgent {
           note = args.description;
           // Coordinates are relative to the image, so the request can use the small JPEG preview.
           const image = await preview(png, 1024);
-          // The orchestrator's model on slot 1: slot 0 holds its conversation and must not be evicted.
+          // The orchestrator's model without tools: slot 0 holds its conversation and must not be evicted.
           const completion = await models.completeSimple(
             side,
             {
@@ -635,9 +635,9 @@ export class StudioAgent {
     this.judge = judge;
     this.judgeApi = judgeApi;
     this.harness = await Harness.open(this.storage, { models, registry, settings: { toolExecution: "sequential" }, env: () => files.env }, ctx);
-    this.root = await this.harness.root(ctx, { agent: { model: { provider: LOCAL_PROVIDER, modelId: orchestrator.id } } });
+    this.root = await this.harness.root(ctx, { agent: { model: { provider: orchestrator.provider, modelId: orchestrator.id } } });
     // The configured orchestrator applies to an existing conversation too (a store opened with another model or provider).
-    await this.root.configure({ model: { provider: LOCAL_PROVIDER, modelId: orchestrator.id }, thinkingLevel: store.state.thinking }, ctx);
+    await this.root.configure({ model: { provider: orchestrator.provider, modelId: orchestrator.id }, thinkingLevel: store.state.thinking }, ctx);
     this.harness.resume(); // continue a run the previous process left unfinished
   }
 

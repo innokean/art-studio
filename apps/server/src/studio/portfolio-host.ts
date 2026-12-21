@@ -3,7 +3,7 @@
  * (portfolio-run.ts). Batch semantics:
  * - renderBatch runs ops with bounded concurrency (keeping memory bounded on large edit batches)
  *   and batch priority on model-service.
- * - reviewBatch runs the judge one image at a time through direct streamSimple calls on `/v1`.
+ * - reviewBatch runs the judge one image at a time through direct streamSimple calls on its registered provider.
  * Both are idempotent per job id: renders leave receipts (`ImageOp.taskId` — a resumed batch
  * finds its op instead of rendering twice or double-counting budget), and a re-executed review
  * simply re-asks the judge.
@@ -28,7 +28,8 @@ async function judgeOnce(s: Studio, content: ({ type: "text"; text: string } | P
       messages: [{ role: "user", timestamp: Date.now(), content }],
     }),
     // thinkingLevel medium and the thinking budget match the review conversation path (agent.ts review tool).
-    { apiKey: "local", reasoning: "medium" },
+    // The models collection resolves the selected provider's API key (local or Azure Foundry).
+    { reasoning: "medium" },
   );
   let final: AssistantMessage | undefined;
   let failure: string | undefined;
