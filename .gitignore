@@ -11,5 +11,6 @@ apps/web/dist/
 /models/
 /config/*.local.json
 *.service.local
+AGENTS.client.md
 # Explicitly dated files and folders (plans, notes, reports, …) are local-only.
 20[0-9][0-9]-*

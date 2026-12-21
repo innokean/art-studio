@@ -51,8 +51,10 @@ export async function stop() {
   await fetch("/api/stop", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
 }
 
-export async function resetChat() {
-  await fetch("/api/reset", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+export async function resetChat(): Promise<{ chatStart?: string }> {
+  const r = await fetch("/api/reset", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  if (!r.ok) throw new Error(`reset failed: HTTP ${r.status} ${await r.text()}`);
+  return (await r.json()) as { chatStart?: string };
 }
 
 export async function saveSettings(body: { thinking?: ThinkingLevel; modelParams?: Record<string, ModelParams | null>; upscale?: UpscaleBack; voice?: Partial<VoiceSettings> }) {

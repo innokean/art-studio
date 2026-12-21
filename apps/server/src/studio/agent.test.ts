@@ -51,9 +51,12 @@ test("the generate tool accepts native dimensions above 2048 while retaining dim
 test("the transcript keeps messages from before a head marker (new chat; compaction works the same way)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "studio-agent-"));
   // No backend listens: the model call fails, but the user's message is committed first.
-  const agent = new StudioAgent(new StudioStore(dir), { cancelCurrent: async () => null } as unknown as Renderer);
+  const store = new StudioStore(dir);
+  const agent = new StudioAgent(store, { cancelCurrent: async () => null } as unknown as Renderer);
   try {
     await agent.open(setup());
+    const version = store.addVersion({ sha: "old", width: 1, height: 1, name: "old.png" });
+    store.putRegions([{ label: "R1", version: version.id, x: 0, y: 0, w: 1, h: 1, note: "" }]);
     await agent.submit("req-1", "first message", null, [], "qwen-image-21");
     await agent.stop(); // the model call retries; end the run so the reset lands
     for (let i = 0; i < 50 && (await agent.view()).busy; i++) await new Promise((r) => setTimeout(r, 100));
@@ -63,6 +66,8 @@ test("the transcript keeps messages from before a head marker (new chat; compact
       v.items.filter((i) => i.role === "user" || i.role === "reset").map((i) => i.role === "user" ? i.text : "reset"),
       ["first message", "reset"],
     );
+    assert.deepEqual(store.state.regions, [], "new chat clears stored regions");
+    assert.equal(store.version(version.id), version, "new chat keeps gallery images");
   } finally {
     await agent.harness?.close(BACKGROUND_CONTEXT);
     rmSync(dir, { recursive: true, force: true });

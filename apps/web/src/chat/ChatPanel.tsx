@@ -303,7 +303,7 @@ export function ChatPanel(props: ChatPanelProps) {
       onDrop={onDrop}
     >
       <div className="chat-bar">
-        <button type="button" onClick={props.onReset} disabled={chat.busy} title="Start a new chat: the assistant forgets the conversation; images stay" data-testid="new-chat">
+        <button type="button" onClick={props.onReset} disabled={chat.busy} title="Start a new chat: clear the canvas and attachments; images stay in the gallery" data-testid="new-chat">
           New chat
         </button>
         <label className="chat-bar-field" title="How much the assistant thinks before acting (slower, more careful)">

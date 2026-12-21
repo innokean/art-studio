@@ -333,7 +333,7 @@ step(`Brush paints one region from two strokes; Ctrl+Z leaves ${JSON.stringify(p
   step("Brush mask is drawn under the cursor at device pixel ratio 2");
 }
 
-// Strip: hide a thumbnail, show hidden, unhide; after New chat only the current chat's images (and the viewed one).
+// Strip: hide a thumbnail, show hidden, unhide; New chat blanks the canvas and keeps the gallery available.
 {
   const thumbs = () => page.locator('[data-testid="candidate-strip"] .thumb').evaluateAll((els) => els.map((e) => e.dataset.version));
   const all = await thumbs();
@@ -350,13 +350,29 @@ step(`Brush paints one region from two strokes; Ctrl+Z leaves ${JSON.stringify(p
   step(`Strip: ${victim} hidden, shown dimmed under Hidden (1), restored`);
 
   const viewed = await ws(() => window.__workspace.image().id);
+  await page.locator('[data-testid="add-ref"]').click();
+  assert.equal(await page.locator('[data-testid="ref-chip"]').count(), 1, "ref attached before New chat");
+  assert.ok((await page.locator('[data-testid="composer-chips"] .chip').count()) >= 2, "both region and ref chips attached before New chat");
   await page.getByRole("button", { name: "New chat" }).click();
-  await page.waitForFunction((n) => document.querySelectorAll('[data-testid="candidate-strip"] .thumb').length < n, all.length);
-  assert.deepEqual(await thumbs(), [viewed]);
+  await page.waitForFunction(() => window.__workspace.image() === null);
+  assert.equal(await ws(() => window.__workspace.image()), null, "New chat leaves a blank canvas");
+  assert.deepEqual(await ws(() => window.__workspace.regions()), [], "New chat clears regions");
+  assert.equal(await page.locator('[data-testid="composer-chips"] .chip').count(), 0, "New chat clears attached regions and references");
+  await page.waitForFunction(() => document.querySelectorAll('[data-testid="candidate-strip"] .thumb').length === 0);
+  assert.deepEqual(await thumbs(), [], "This chat starts without images");
+
+  // The blank canvas survives a reload; All still exposes every old image, and one can be attached explicitly.
+  await page.reload();
+  await page.getByRole("button", { name: "All", exact: true }).waitFor();
+  assert.equal(await ws(() => window.__workspace.image()), null, "reload preserves the blank canvas");
   await page.getByRole("button", { name: "All", exact: true }).click();
   assert.deepEqual(await thumbs(), all);
-  await page.getByRole("button", { name: "This chat" }).click();
-  step(`Strip after New chat: only ${viewed} (the viewed image); All shows ${all.length}`);
+  await page.locator(`.thumb[data-version="${viewed}"]`).click();
+  await page.waitForFunction((id) => window.__workspace.image()?.id === id, viewed);
+  await page.locator('[data-testid="add-ref"]').click();
+  assert.equal(await page.locator('[data-testid="ref-chip"]').count(), 1);
+  assert.match(await page.locator('[data-testid="ref-chip"]').textContent(), new RegExp(viewed));
+  step(`New chat: blank canvas and attachments; All retains ${all.length} images and ${viewed} can be attached as a ref`);
 }
 
 assert.deepEqual(errors, [], `page errors: ${errors.join("\n")}`);

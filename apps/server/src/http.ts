@@ -203,7 +203,7 @@ export function startHttp(s: Studio, opts: { port: number; host: string; devPort
     }
     if (req.method === "POST" && path === "/api/reset") {
       await agent.reset();
-      return json(res, 200, { ok: true });
+      return json(res, 200, { ok: true, chatStart: store.state.chatStart });
     }
     if (req.method === "POST" && path === "/api/hide") {
       const b = await readJson<{ ids: string[]; hidden: boolean }>(req);

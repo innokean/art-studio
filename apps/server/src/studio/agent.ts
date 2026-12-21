@@ -686,12 +686,13 @@ export class StudioAgent {
     return { submission, regions };
   }
 
-  /** New chat: the model stops seeing earlier messages; images, regions and the transcript stay. */
+  /** New chat: the model stops seeing earlier messages; images and the transcript stay, attachments are cleared. */
   async reset() {
     await this.root.reset(undefined, ctx);
     this.lastImageSent = null;
     this.request = null;
     this.store.state.chatStart = new Date().toISOString();
+    this.store.state.regions = [];
     this.store.save();
   }
 

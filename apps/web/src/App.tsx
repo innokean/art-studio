@@ -27,7 +27,9 @@ export function App() {
   const [notice, setNotice] = useState<string | null>(null);
 
   const known = useRef<Set<string> | null>(null);
-  const pollNow = useRef<() => void>(() => {});
+  const seenChatStart = useRef<string | undefined>(undefined);
+  const resetInFlight = useRef(false);
+  const pollNow = useRef<(opts?: { preserveError?: boolean }) => void>(() => {});
   const pollSeq = useRef(0);
   const appliedSeq = useRef(0);
   const stateEtag = useRef<string | undefined>(undefined);
@@ -38,23 +40,42 @@ export function App() {
   const imageOrder = useRef<string[]>([]);
 
   /** Merge a server snapshot: regions and the label counter on every poll (the model can create regions via
-   * mark_region), model/current image on first load; later jump to new candidates. */
+   * mark_region), model/current image on first load; later jump to new candidates. A changed chatStart
+   * (New chat from another tab, or a reset whose response was lost) clears the workspace attachments too. */
   const applyState = useCallback((s: StateSnapshot) => {
+    const resetObserved = known.current !== null && seenChatStart.current !== s.chatStart;
+    seenChatStart.current = s.chatStart;
     setState(s);
-    setRegions((rs) => {
-      const merged = mergeServerRegions(rs, s.regions, s.nextRegion);
-      setRegionCounter(merged.next); // idempotent (takes the max), so safe in an updater React may call twice
-      return merged.regions;
-    });
+    if (resetObserved) {
+      setRegions(() => {
+        const merged = mergeServerRegions([], s.regions, s.nextRegion);
+        setRegionCounter(merged.next);
+        return merged.regions;
+      });
+      setCurrentImageId(null);
+      setSelectedRegionId(null);
+      setChips([]);
+      setRefs([]);
+    } else {
+      setRegions((rs) => {
+        const merged = mergeServerRegions(rs, s.regions, s.nextRegion);
+        setRegionCounter(merged.next); // idempotent (takes the max), so safe in an updater React may call twice
+        return merged.regions;
+      });
+    }
     if (known.current === null) {
       known.current = new Set(s.versions.map((v) => v.id));
       setModel(s.activeModel);
-      setCurrentImageId(s.versions.at(-1)?.id ?? null);
+      const latest = s.versions.at(-1);
+      // A chat started without any new images reloads to a blank canvas, not the previous chat's latest image.
+      setCurrentImageId(latest && (!s.chatStart || latest.createdAt >= s.chatStart) ? latest.id : null);
       return;
     }
     const fresh = s.versions.filter((v) => !known.current!.has(v.id));
     for (const v of fresh) known.current.add(v.id);
-    const firstCandidate = fresh.find((v) => v.opId);
+    // An invalidated poll can make pre-reset versions look fresh on the next response; only a candidate from
+    // this chat may automatically replace the blank canvas.
+    const firstCandidate = fresh.find((v) => v.opId && (!s.chatStart || v.createdAt >= s.chatStart));
     if (firstCandidate) setCurrentImageId(firstCandidate.id);
   }, []);
 
@@ -62,12 +83,12 @@ export function App() {
   useEffect(() => {
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const tick = async () => {
+    const tick = async (opts?: { preserveError?: boolean }) => {
       clearTimeout(timer);
       const seq = ++pollSeq.current;
       try {
         const [sRes, cRes] = await Promise.all([fetchState(stateEtag.current), fetchChat(chatEtag.current)]);
-        if (stopped || seq < appliedSeq.current) return;
+        if (stopped || resetInFlight.current || seq < appliedSeq.current) return;
         appliedSeq.current = seq;
         stateEtag.current = sRes.etag;
         chatEtag.current = cRes.etag;
@@ -76,17 +97,17 @@ export function App() {
           setChat(cRes.data);
           lastBusy.current = cRes.data.busy;
         }
-        setError(null);
+        if (!opts?.preserveError) setError(null);
       } catch {
-        if (!stopped && seq >= appliedSeq.current) {
+        if (!stopped && !resetInFlight.current && seq >= appliedSeq.current) {
           setError("Studio server not reachable (npm start / npm run server).");
         }
       }
       if (!stopped && seq === pollSeq.current) {
-        timer = setTimeout(tick, lastBusy.current ? 700 : 2500);
+        timer = setTimeout(() => void tick(), lastBusy.current ? 700 : 2500);
       }
     };
-    pollNow.current = () => void tick();
+    pollNow.current = (opts) => void tick(opts);
     void tick();
     return () => {
       stopped = true;
@@ -340,7 +361,7 @@ export function App() {
   );
 
   async function send(override?: string) {
-    if (sendingRef.current) return;
+    if (sendingRef.current || resetInFlight.current) return;
     const rawText = override ?? composerText;
     const text = rawText.trim();
     if (!text) return;
@@ -399,6 +420,37 @@ export function App() {
       pollNow.current();
     } catch (e) {
       setError(String((e as Error).message));
+    }
+  }
+
+  async function reset() {
+    if (resetInFlight.current || sendingRef.current) return;
+    resetInFlight.current = true;
+    // Clear immediately so actions taken while the request is in flight are not wiped by its response.
+    appliedSeq.current = ++pollSeq.current; // ignore polls that started before the reset
+    const previous = { currentImageId, selectedRegionId, chips, refs, regions };
+    setCurrentImageId(null);
+    setSelectedRegionId(null);
+    setChips([]);
+    setRefs([]);
+    setRegions([]);
+    let failed = false;
+    try {
+      const result = await resetChat();
+      if (result.chatStart) seenChatStart.current = result.chatStart;
+      appliedSeq.current = ++pollSeq.current; // ignore polls that ran while the reset was in flight
+    } catch (e) {
+      failed = true;
+      appliedSeq.current = ++pollSeq.current;
+      setCurrentImageId(previous.currentImageId);
+      setSelectedRegionId(previous.selectedRegionId);
+      setChips(previous.chips);
+      setRefs(previous.refs);
+      setRegions(previous.regions);
+      setError(String((e as Error).message));
+    } finally {
+      resetInFlight.current = false;
+      pollNow.current({ preserveError: failed });
     }
   }
 
@@ -481,7 +533,7 @@ export function App() {
             onAttachCurrentAsRef={() => currentImageId && setRefs((r) => (r.includes(currentImageId) ? r : [...r, currentImageId].slice(0, 3)))}
             onRemoveRef={(id) => setRefs((r) => r.filter((x) => x !== id))}
             onDropReferenceFiles={(files) => void addReferenceFiles(files)}
-            onReset={() => void resetChat().then(() => pollNow.current())}
+            onReset={() => void reset()}
             selectedRegionId={selectedRegionId}
             currentImageId={currentImageId}
             model={model}

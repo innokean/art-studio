@@ -127,6 +127,12 @@ test("startHttp serves ETags (304 on unchanged state), maps bad JSON to 400 and 
     });
     assert.equal(badJson.status, 400);
 
+    // Reset reports the new chat start so the caller can avoid re-clearing later actions.
+    store.state.chatStart = "2026-12-21T00:00:00.000Z";
+    const reset = await fetch(`${base}/api/reset`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    assert.equal(reset.status, 200);
+    assert.deepEqual(await reset.json(), { ok: true, chatStart: store.state.chatStart });
+
     // BackendError(0) -> 502 (not 500)
     const down = await fetch(`${base}/api/chat`, {
       method: "POST",
